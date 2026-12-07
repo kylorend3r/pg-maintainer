@@ -314,6 +314,12 @@ struct Args {
     )]
     xmin_horizon_warn_age: i64,
 
+    // ── Autovacuum-disabled inventory ────────────────────────────────────────
+    /// Disable the pre-flight list of tables with autovacuum disabled. It runs
+    /// for needs-vacuum, prevent-bloat and prevent-wraparound.
+    #[arg(long, help = "Skip the report of tables with autovacuum disabled")]
+    skip_autovacuum_disabled_check: bool,
+
     // ── Explicit table list ──────────────────────────────────────────────────
     /// Schema-qualified tables to VACUUM (ANALYZE) after the selected modes finish,
     /// in addition to them. Unconditional: no discovery criteria apply.
@@ -456,6 +462,7 @@ struct Config {
     max_replica_lag_wait_seconds: Option<u64>,
     skip_xmin_horizon_check: Option<bool>,
     xmin_horizon_warn_age: Option<i64>,
+    skip_autovacuum_disabled_check: Option<bool>,
     also_tables: Option<Vec<String>>,
     sslmode: Option<String>,
     ssl_ca_cert: Option<String>,
@@ -642,6 +649,9 @@ fn merge_config(file: Config, mut args: Args) -> Args {
         && let Some(v) = file.xmin_horizon_warn_age
     {
         args.xmin_horizon_warn_age = v;
+    }
+    if !args.skip_autovacuum_disabled_check {
+        args.skip_autovacuum_disabled_check = file.skip_autovacuum_disabled_check.unwrap_or(false);
     }
     if args.also_tables.is_none() {
         args.also_tables = file.also_tables;
@@ -1485,6 +1495,41 @@ async fn run() -> Result<u8> {
             .context("Failed to check the vacuum horizon")?;
     }
 
+    // Report tables with autovacuum disabled. The set also labels needs-vacuum candidates.
+    let mut autovacuum_disabled = std::collections::HashSet::new();
+    let wants_inventory = [
+        Mode::NeedsVacuum,
+        Mode::PreventBloat,
+        Mode::PreventWraparound,
+    ]
+    .iter()
+    .any(|m| enabled_modes.contains(m));
+    if wants_inventory && !args.skip_autovacuum_disabled_check {
+        match operations::find_autovacuum_disabled_tables(&client, &schemas, args.table.as_deref())
+            .await
+        {
+            Ok(tables) => {
+                let (threshold, scale_factor) =
+                    operations::get_vacuum_settings(&client).await.unwrap_or((
+                        pg_maintainer::config::DEFAULT_VACUUM_THRESHOLD,
+                        pg_maintainer::config::DEFAULT_VACUUM_SCALE_FACTOR,
+                    ));
+                operations::log_autovacuum_disabled(
+                    &tables,
+                    args.vacuum_threshold.unwrap_or(threshold),
+                    args.vacuum_scale_factor.unwrap_or(scale_factor),
+                    &logger,
+                );
+                autovacuum_disabled
+                    .extend(tables.into_iter().map(|t| (t.schema_name, t.table_name)));
+            }
+            Err(e) => logger.log(
+                LogLevel::Warning,
+                &format!("Cannot observe which tables have autovacuum disabled: {e:#}"),
+            ),
+        }
+    }
+
     // Resolve the explicit table list against the schemas and the catalog.
     let also_tables = operations::resolve_explicit_tables(&client, &also_tables, &schemas, &logger)
         .await
@@ -1860,6 +1905,7 @@ async fn run() -> Result<u8> {
             &mut shutdown_rx,
             vacuum_opts,
             lag_gate.as_deref(),
+            &autovacuum_disabled,
         )
         .await
         .context("VACUUM NEEDS VACUUM phase failed")?;

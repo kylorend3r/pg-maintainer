@@ -900,3 +900,38 @@ pub const FIND_EXPLICIT_TABLES: &str = r#"
     JOIN pg_class     c ON c.relnamespace = n.oid AND c.relname = req.table_name
     WHERE c.relkind IN ('r', 'm', 'p');
 "#;
+
+/// Tables with autovacuum disabled on the table, its TOAST table, or both.
+/// Reloptions are stored as typed (`false`, `off`, `0`), hence the boolean cast.
+/// Parameters:
+///   $1 = array of schema names (text[])
+///   $2 = table name, or NULL for all tables (text)
+pub const FIND_AUTOVACUUM_DISABLED_TABLES: &str = r#"
+    SELECT schemaname, tablename, size_bytes, n_live_tup, n_dead_tup, xid_age, last_vacuumed,
+           CASE WHEN on_table AND on_toast THEN 'both'
+                WHEN on_table THEN 'table'
+                ELSE 'toast' END AS scope
+    FROM (
+        SELECT t.schemaname,
+               t.relname AS tablename,
+               pg_table_size(t.relid) AS size_bytes,
+               COALESCE(t.n_live_tup, 0) AS n_live_tup,
+               COALESCE(t.n_dead_tup, 0) AS n_dead_tup,
+               age(c.relfrozenxid)::bigint AS xid_age,
+               GREATEST(t.last_vacuum, t.last_autovacuum)::text AS last_vacuumed,
+               EXISTS (SELECT 1 FROM pg_options_to_table(c.reloptions)
+                       WHERE option_name = 'autovacuum_enabled'
+                         AND option_value::boolean IS FALSE) AS on_table,
+               EXISTS (SELECT 1 FROM pg_options_to_table(tc.reloptions)
+                       WHERE option_name = 'autovacuum_enabled'
+                         AND option_value::boolean IS FALSE) AS on_toast
+        FROM pg_stat_user_tables t
+        JOIN pg_class c ON c.oid = t.relid
+        LEFT JOIN pg_class tc ON tc.oid = c.reltoastrelid
+        WHERE t.schemaname = ANY($1::text[])
+          AND ($2::text IS NULL OR t.relname = $2)
+          AND c.relkind != 'p'
+    ) s
+    WHERE on_table OR on_toast
+    ORDER BY xid_age DESC, schemaname, tablename;
+"#;

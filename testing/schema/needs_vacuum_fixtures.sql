@@ -36,6 +36,16 @@ CREATE TABLE nv_fixtures.healthy (id int) WITH (autovacuum_enabled = false);
 INSERT INTO nv_fixtures.healthy SELECT generate_series(1, 10);
 VACUUM nv_fixtures.healthy;
 
+-- 5. Spelled `off`, and disabled on the TOAST table only. Both cross the threshold.
+CREATE TABLE nv_fixtures.disabled_off (id int, t text) WITH (autovacuum_enabled = off);
+CREATE TABLE nv_fixtures.toast_disabled (id int, t text) WITH (toast.autovacuum_enabled = false);
+INSERT INTO nv_fixtures.disabled_off SELECT g, 'x' FROM generate_series(1, 20000) g;
+INSERT INTO nv_fixtures.toast_disabled SELECT g, 'x' FROM generate_series(1, 20000) g;
+ANALYZE nv_fixtures.disabled_off;
+ANALYZE nv_fixtures.toast_disabled;
+DELETE FROM nv_fixtures.disabled_off WHERE id <= 10000;
+DELETE FROM nv_fixtures.toast_disabled WHERE id <= 10000;
+
 -- Stats are flushed asynchronously; give them a moment.
 SELECT pg_sleep(2);
 SELECT relname, n_live_tup, n_dead_tup, n_ins_since_vacuum

@@ -584,3 +584,49 @@ async fn test_log_file_json_entries_are_valid_json() {
 
     let _ = client.query("SELECT 1", &[]).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL at 127.0.0.1:5432 (pgm_test)"]
+async fn test_autovacuum_disabled_inventory_reports_scope() {
+    let (client, connection) = tokio_postgres::connect(
+        "host=127.0.0.1 port=5432 user=pgm_test password=pgm_test dbname=pgm_test",
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS avd_test CASCADE;
+             CREATE SCHEMA avd_test;
+             CREATE TABLE avd_test.on_table (t text) WITH (autovacuum_enabled = off);
+             CREATE TABLE avd_test.on_toast (t text) WITH (toast.autovacuum_enabled = false);
+             CREATE TABLE avd_test.on_both (t text)
+                 WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false);
+             CREATE TABLE avd_test.enabled (t text) WITH (autovacuum_enabled = true);",
+        )
+        .await
+        .unwrap();
+
+    let schemas = vec!["avd_test".to_string()];
+    let mut found: Vec<(String, String)> =
+        pg_maintainer::operations::find_autovacuum_disabled_tables(&client, &schemas, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.table_name, t.scope))
+            .collect();
+    found.sort();
+    client
+        .batch_execute("DROP SCHEMA avd_test CASCADE")
+        .await
+        .unwrap();
+
+    let expected = [
+        ("on_both", "both"),
+        ("on_table", "table"),
+        ("on_toast", "toast"),
+    ]
+    .map(|(t, s)| (t.to_string(), s.to_string()));
+    assert_eq!(found, expected);
+}

@@ -132,6 +132,9 @@ silence-mode = false     # suppress terminal output; logs still written to file
 # skip-xmin-horizon-check = false            # set true to disable the check
 # xmin-horizon-warn-age = 1000000            # emit WARNING if blockers exceed this XID age
 
+# ── Autovacuum-disabled report ────────────────────────────────────────────────
+# skip-autovacuum-disabled-check = false     # set true to disable the report
+
 # ── Explicit table list ───────────────────────────────────────────────────────
 # VACUUM (ANALYZE) these tables after the selected modes finish, in addition to
 # them, with no discovery thresholds applied. Names must be schema-qualified.
