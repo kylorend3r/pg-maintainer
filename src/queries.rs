@@ -797,7 +797,7 @@ pub const INSERT_MAINTENANCE_LOG: &str = r#"
       (schema_name, table_name, operation, mode, status,
        dead_tuples_before, dead_tuples_removed, duration_ms, error_message, run_started_at)
     VALUES
-      ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+      ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 "#;
 
 /// Every standby currently streaming from this primary, with its replay lag.

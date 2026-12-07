@@ -914,6 +914,7 @@ async fn run() -> Result<u8> {
     // The runtime budget counts from here, so connect and pre-flight are included.
     let launched = std::time::Instant::now();
     let launched_at = jiff::Zoned::now();
+    let run_started_at = std::time::SystemTime::now();
     let mut args = Args::parse();
 
     if args.password.is_some() {
@@ -1676,6 +1677,7 @@ async fn run() -> Result<u8> {
         lock_timeout_retries: args.lock_timeout_retries,
         lock_timeout_retry_delay_ms: args.lock_timeout_retry_delay_ms,
         deadline: deadline_instant,
+        run_started_at,
     };
 
     let vacuum_opts = pg_maintainer::types::VacuumOptions {

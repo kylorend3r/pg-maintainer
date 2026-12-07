@@ -77,8 +77,8 @@ pub async fn try_acquire_schema_lock(client: &Client, schemas: &[String]) -> Res
 
 /// Insert a maintenance operation log entry (only if not dry_run).
 /// Logging failures are silently ignored to prevent operation failures.
-async fn log_maintenance_operation(client: &Client, dry_run: bool, entry: LogEntry<'_>) {
-    if dry_run {
+async fn log_maintenance_operation(client: &Client, policy: RunPolicy, entry: LogEntry<'_>) {
+    if policy.dry_run {
         return; // Don't log during dry-run
     }
 
@@ -92,6 +92,7 @@ async fn log_maintenance_operation(client: &Client, dry_run: bool, entry: LogEnt
         &entry.dead_tuples_reduced_approx,
         &entry.duration_ms,
         &entry.error_message,
+        &policy.run_started_at,
     ];
 
     if client
@@ -711,7 +712,7 @@ async fn handle_shutdown_interrupt(
     if !client.is_closed() {
         log_maintenance_operation(
             client,
-            policy.dry_run,
+            policy,
             LogEntry {
                 schema,
                 table,
@@ -1224,7 +1225,7 @@ pub async fn run_vacuum_never_vacuumed(
                 }
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -1288,7 +1289,7 @@ pub async fn run_vacuum_never_vacuumed(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -1440,7 +1441,7 @@ pub async fn run_analyze_never_analyzed(
                 );
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -1504,7 +1505,7 @@ pub async fn run_analyze_never_analyzed(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -1698,7 +1699,7 @@ pub async fn run_freeze_wraparound(
                 logger.log_table_success(&t.schema_name, &t.table_name, OP_FREEZE, start.elapsed());
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -1762,7 +1763,7 @@ pub async fn run_freeze_wraparound(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -1943,7 +1944,7 @@ pub async fn run_bloat_vacuum(
                 }
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -2007,7 +2008,7 @@ pub async fn run_bloat_vacuum(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -2222,7 +2223,7 @@ pub async fn run_needs_vacuum(
                 }
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -2286,7 +2287,7 @@ pub async fn run_needs_vacuum(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -2450,7 +2451,7 @@ pub async fn run_vacuum_overdue(
                 );
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -2514,7 +2515,7 @@ pub async fn run_vacuum_overdue(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -2677,7 +2678,7 @@ pub async fn run_analyze_overdue(
                 );
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -2741,7 +2742,7 @@ pub async fn run_analyze_overdue(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -3508,7 +3509,7 @@ pub async fn run_also_tables(
                 }
                 log_maintenance_operation(
                     client,
-                    policy.dry_run,
+                    policy,
                     LogEntry {
                         schema: &t.schema_name,
                         table: &t.table_name,
@@ -3572,7 +3573,7 @@ pub async fn run_also_tables(
                     );
                     log_maintenance_operation(
                         client,
-                        policy.dry_run,
+                        policy,
                         LogEntry {
                             schema: &t.schema_name,
                             table: &t.table_name,
@@ -3609,6 +3610,7 @@ mod tests {
             lock_timeout_retries,
             lock_timeout_retry_delay_ms: 50,
             deadline: None,
+            run_started_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -3807,6 +3809,19 @@ mod status_tests {
     fn logbook_statuses_fit_the_column() {
         for status in [STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED] {
             assert!(status.len() <= 16, "{status} is too long");
+        }
+    }
+
+    #[test]
+    fn views_only_rely_on_written_statuses() {
+        for view in [
+            crate::schema::TABLE_HEALTH_VIEW,
+            crate::schema::REPEAT_OFFENDERS_VIEW,
+        ] {
+            for part in view.select.split("status = '").skip(1) {
+                let status = part.split('\'').next().unwrap_or_default();
+                assert!([STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED].contains(&status));
+            }
         }
     }
 }
