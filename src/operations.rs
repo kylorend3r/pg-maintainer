@@ -3317,27 +3317,6 @@ pub async fn run_also_tables(
             }
         }
 
-        if let Some(gate) = lag_gate {
-            match wait_for_replica_lag(
-                client,
-                gate,
-                &t.schema_name,
-                &t.table_name,
-                policy,
-                logger,
-                shutdown_rx,
-            )
-            .await?
-            {
-                LagGateVerdict::Proceed => {}
-                LagGateVerdict::SkipTable => {
-                    summary.skipped += 1;
-                    continue;
-                }
-                LagGateVerdict::ShutdownRequested => break,
-            }
-        }
-
         let proceed = handle_active_vacuums(
             client,
             &t.schema_name,
