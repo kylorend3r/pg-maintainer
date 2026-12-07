@@ -709,7 +709,7 @@ async fn handle_shutdown_interrupt(
                 table,
                 operation,
                 mode,
-                status: "cancelled",
+                status: STATUS_CANCELLED,
                 dead_tuples_before: None,
                 dead_tuples_reduced_approx: None,
                 duration_ms,
@@ -1065,6 +1065,10 @@ async fn handle_active_vacuums(
 
 // ─── Operation runners ────────────────────────────────────────────────────────
 
+const STATUS_SUCCESS: &str = "success";
+const STATUS_ERROR: &str = "error";
+const STATUS_CANCELLED: &str = "cancelled";
+
 const OP_VACUUM: &str = "VACUUM";
 const OP_ANALYZE: &str = "ANALYZE";
 const OP_FREEZE: &str = "VACUUM FREEZE";
@@ -1209,7 +1213,7 @@ pub async fn run_vacuum_never_vacuumed(
                         table: &t.table_name,
                         operation: "VACUUM",
                         mode: "never-vacuumed",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -1270,7 +1274,7 @@ pub async fn run_vacuum_never_vacuumed(
                             table: &t.table_name,
                             operation: "VACUUM",
                             mode: "never-vacuumed",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -1414,7 +1418,7 @@ pub async fn run_analyze_never_analyzed(
                         table: &t.table_name,
                         operation: "ANALYZE",
                         mode: "never-analyzed",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -1475,7 +1479,7 @@ pub async fn run_analyze_never_analyzed(
                             table: &t.table_name,
                             operation: "ANALYZE",
                             mode: "never-analyzed",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -1661,7 +1665,7 @@ pub async fn run_freeze_wraparound(
                         table: &t.table_name,
                         operation: "FREEZE",
                         mode: "prevent-wraparound",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -1722,7 +1726,7 @@ pub async fn run_freeze_wraparound(
                             table: &t.table_name,
                             operation: "FREEZE",
                             mode: "prevent-wraparound",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -1895,7 +1899,7 @@ pub async fn run_bloat_vacuum(
                         table: &t.table_name,
                         operation: "VACUUM",
                         mode: "prevent-bloat",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -1956,7 +1960,7 @@ pub async fn run_bloat_vacuum(
                             table: &t.table_name,
                             operation: "VACUUM",
                             mode: "prevent-bloat",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -2143,7 +2147,7 @@ pub async fn run_needs_vacuum(
                         table: &t.table_name,
                         operation: "VACUUM",
                         mode: "needs-vacuum",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -2204,7 +2208,7 @@ pub async fn run_needs_vacuum(
                             table: &t.table_name,
                             operation: "VACUUM",
                             mode: "needs-vacuum",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -2360,7 +2364,7 @@ pub async fn run_vacuum_overdue(
                         table: &t.table_name,
                         operation: "VACUUM",
                         mode: "vacuum-overdue",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -2421,7 +2425,7 @@ pub async fn run_vacuum_overdue(
                             table: &t.table_name,
                             operation: "VACUUM",
                             mode: "vacuum-overdue",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -2576,7 +2580,7 @@ pub async fn run_analyze_overdue(
                         table: &t.table_name,
                         operation: "ANALYZE",
                         mode: "analyze-overdue",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -2637,7 +2641,7 @@ pub async fn run_analyze_overdue(
                             table: &t.table_name,
                             operation: "ANALYZE",
                             mode: "analyze-overdue",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -3389,7 +3393,7 @@ pub async fn run_also_tables(
                         table: &t.table_name,
                         operation: OP_VACUUM_ANALYZE,
                         mode: "also-tables",
-                        status: "success",
+                        status: STATUS_SUCCESS,
                         dead_tuples_before: result.dead_tuples_before,
                         dead_tuples_reduced_approx: result.dead_tuples_reduced_approx,
                         duration_ms,
@@ -3450,7 +3454,7 @@ pub async fn run_also_tables(
                             table: &t.table_name,
                             operation: OP_VACUUM_ANALYZE,
                             mode: "also-tables",
-                            status: "error",
+                            status: STATUS_ERROR,
                             dead_tuples_before: None,
                             dead_tuples_reduced_approx: None,
                             duration_ms,
@@ -3563,5 +3567,18 @@ mod tests {
             vacuum_analyze_sql("public", "t", all_flags(Some(4))),
             "VACUUM (VERBOSE, ANALYZE, TRUNCATE FALSE, DISABLE_PAGE_SKIPPING, SKIP_LOCKED, INDEX_CLEANUP TRUE, PARALLEL 4) \"public\".\"t\""
         );
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    /// `maintenance_logbook.status` is VARCHAR(16); a longer value fails the INSERT.
+    #[test]
+    fn logbook_statuses_fit_the_column() {
+        for status in [STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED] {
+            assert!(status.len() <= 16, "{status} is too long");
+        }
     }
 }

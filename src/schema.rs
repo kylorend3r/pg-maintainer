@@ -40,6 +40,17 @@ const COMMENT_BEFORE_SQL: &str = "COMMENT ON COLUMN maintainer_logbook.maintenan
 const COMMENT_REMOVED_SQL: &str = "COMMENT ON COLUMN maintainer_logbook.maintenance_logbook.dead_tuples_removed IS \
     'Approximate: decrease in the n_dead_tup estimate across the operation, not an exact count of removed tuples'";
 
+/// Idempotent changes applied to the logbook after its objects exist. Add new
+/// columns here with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`.
+const MIGRATIONS: &[&str] = &[COMMENT_BEFORE_SQL, COMMENT_REMOVED_SQL];
+
+/// Best-effort: the logbook may be owned by another role, which must not fail the run.
+async fn apply_migrations(client: &Client) {
+    for statement in MIGRATIONS {
+        let _ = client.execute(*statement, &[]).await;
+    }
+}
+
 /// Check if a schema exists in the target database.
 async fn schema_exists(client: &Client, schema_name: &str) -> Result<bool> {
     let row = client
@@ -81,9 +92,7 @@ pub async fn ensure_logbook_schema(client: &Client) -> Result<bool> {
         .await
         .context("Failed to create logbook timestamp index")?;
 
-    // Best-effort: the logbook may be owned by another role, which must not fail the run.
-    let _ = client.execute(COMMENT_BEFORE_SQL, &[]).await;
-    let _ = client.execute(COMMENT_REMOVED_SQL, &[]).await;
+    apply_migrations(client).await;
 
     Ok(!exists)
 }
