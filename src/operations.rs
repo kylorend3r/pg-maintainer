@@ -2,7 +2,7 @@ use crate::config::{AUTOVACUUM_DISABLED_LIST_CAP, AUTOVACUUM_DISABLED_XID_AGE};
 use crate::db_error::{self, ConnectionLost};
 use crate::deadline;
 use crate::logging::{LogContext, LogLevel, Logger};
-use crate::policy::{self, PolicyMode, PolicyRow, WRAPAROUND_CEILING_PCT};
+use crate::policy::{self, Baseline, PolicyMode, PolicyRow, SessionTuning, WRAPAROUND_CEILING_PCT};
 use crate::queries;
 use crate::types::{
     AutovacuumDisabledTable, BloatTableInfo, ExplicitTable, FreezeTableInfo, HorizonObservation,
@@ -653,7 +653,13 @@ fn lock_timeout_skip_message(policy: RunPolicy, schema: &str, table: &str) -> St
     };
     format!(
         "Skipping \"{schema}\".\"{table}\" — could not acquire lock within {}ms{retries}",
-        policy.lock_timeout_ms
+        policy
+            .tuning
+            .and_then(|t| t
+                .settings_for(schema, table)
+                .into_iter()
+                .find(|s| s.name == "lock_timeout"))
+            .map_or_else(|| policy.lock_timeout_ms.to_string(), |s| s.value)
     )
 }
 
@@ -761,6 +767,59 @@ fn connection_lost_error(
 /// lock_timeout error immediately — the table is recorded as skipped, and the
 /// caller's loop stops after it on the next shutdown check.
 async fn with_lock_timeout_retry<F, Fut>(
+    client: &Client,
+    mut policy: RunPolicy,
+    schema: &str,
+    table: &str,
+    logger: &Logger,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    op: F,
+) -> Result<OperationResult, tokio_postgres::Error>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<OperationResult, tokio_postgres::Error>>,
+{
+    let settings = policy
+        .tuning
+        .map(|t| t.settings_for(schema, table))
+        .unwrap_or_default();
+    for setting in &settings {
+        apply_setting(client, setting.name, &setting.value, logger).await;
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "\"{schema}\".\"{table}\": {} = {} (table policy)",
+                setting.name, setting.value
+            ),
+        );
+    }
+    // Used in the retry messages below.
+    policy.tuning = None;
+
+    let result = retry_on_lock_timeout(policy, schema, table, logger, shutdown_rx, op).await;
+
+    // Restore, so one table's override cannot leak into the next.
+    for setting in &settings {
+        if !client.is_closed() {
+            apply_setting(client, setting.name, &setting.restore, logger).await;
+        }
+    }
+    result
+}
+
+async fn apply_setting(client: &Client, name: &str, value: &str, logger: &Logger) {
+    if let Err(e) = client
+        .execute(queries::SET_SESSION_SETTING, &[&name, &value])
+        .await
+    {
+        logger.log(
+            LogLevel::Warning,
+            &format!("Could not set {name} = {value}: {e}"),
+        );
+    }
+}
+
+async fn retry_on_lock_timeout<F, Fut>(
     policy: RunPolicy,
     schema: &str,
     table: &str,
@@ -1199,6 +1258,7 @@ pub async fn run_vacuum_never_vacuumed(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -1424,6 +1484,7 @@ pub async fn run_analyze_never_analyzed(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -1687,6 +1748,7 @@ pub async fn run_freeze_wraparound(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -1913,6 +1975,7 @@ pub async fn run_bloat_vacuum(
         logger.log_table_start(i + 1, tables.len(), &t.schema_name, &t.table_name, OP_BLOAT);
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -2187,6 +2250,7 @@ pub async fn run_needs_vacuum(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -2434,6 +2498,7 @@ pub async fn run_vacuum_overdue(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -2661,6 +2726,7 @@ pub async fn run_analyze_overdue(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -3479,6 +3545,7 @@ pub async fn run_also_tables(
         );
         let start = Instant::now();
         match with_lock_timeout_retry(
+            client,
             policy,
             &t.schema_name,
             &t.table_name,
@@ -3612,6 +3679,7 @@ mod tests {
             lock_timeout_retries,
             lock_timeout_retry_delay_ms: 50,
             deadline: None,
+            tuning: None,
             run_started_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
@@ -3709,6 +3777,11 @@ pub struct TablePolicies {
     /// XID age from which `skip` no longer holds back a freeze. 0 if unknown,
     /// so that no freeze is ever skipped on a guess.
     pub wraparound_ceiling: i64,
+    /// `None` if the session settings could not be read: no tuning then.
+    pub baseline: Option<Baseline>,
+    pub escalate: bool,
+    /// Set in enforce mode; the run loops apply it around each table.
+    pub tuning: Option<&'static SessionTuning>,
 }
 
 /// A discovered candidate that policy can act on.
@@ -3752,10 +3825,12 @@ pub async fn load_table_policies(
     client: &Client,
     mode: PolicyMode,
     max_skip_days: i32,
+    escalate: bool,
     logger: &Logger,
 ) -> TablePolicies {
     let mut policies = TablePolicies {
         mode,
+        escalate,
         ..Default::default()
     };
     if mode == PolicyMode::Off {
@@ -3786,6 +3861,33 @@ pub async fn load_table_policies(
         .await
         .map(|age| age / 100 * WRAPAROUND_CEILING_PCT)
         .unwrap_or(0);
+    if !policies.rows.is_empty() {
+        match client.query_one(queries::GET_TUNABLE_SETTINGS, &[]).await {
+            Ok(row) => {
+                policies.baseline = Some(Baseline {
+                    cost_delay_ms: row.get("cost_delay_ms"),
+                    cost_limit: row.get("cost_limit"),
+                    parallel_workers: row.get("parallel_workers"),
+                    lock_timeout_ms: row.get("lock_timeout_ms"),
+                });
+            }
+            Err(e) => logger.log(
+                LogLevel::Warning,
+                &format!("Cannot read session settings, policy tuning is off: {e}"),
+            ),
+        }
+    }
+    if mode == PolicyMode::Enforce {
+        // Lives for the whole run; leaked once so that RunPolicy stays Copy.
+        policies.tuning = policies.baseline.map(|baseline| {
+            &*Box::leak(Box::new(SessionTuning {
+                rows: policies.rows.clone(),
+                baseline,
+                escalate,
+                exempt: Default::default(),
+            }))
+        });
+    }
     policies
 }
 
@@ -3811,6 +3913,11 @@ async fn query_policy_rows(client: &Client, max_skip_days: i32) -> Result<Option
                 skip_ends: row.get("skip_ends"),
                 skip_modes: row.get("skip_modes"),
                 priority: row.get("priority"),
+                bloat_threshold_pct: row.get("bloat_threshold_pct"),
+                vacuum_cost_delay_ms: row.get("vacuum_cost_delay_ms"),
+                vacuum_cost_limit: row.get("vacuum_cost_limit"),
+                vacuum_parallel: row.get("vacuum_parallel"),
+                lock_timeout_ms: row.get("lock_timeout_ms"),
                 owner_team: row.get("owner_team"),
                 reason: row.get("reason"),
             })
@@ -3840,6 +3947,15 @@ pub async fn apply_table_policy<T: PolicyTarget>(
         let (schema, table) = candidate.name();
         let row = policy::resolve(&policies.rows, schema, table);
         let priority = row.and_then(|r| r.priority).unwrap_or(0);
+        let at_ceiling = candidate
+            .wraparound_age()
+            .is_some_and(|age| age >= policies.wraparound_ceiling);
+        if at_ceiling
+            && let Some(tuning) = policies.tuning
+            && let Ok(mut exempt) = tuning.exempt.lock()
+        {
+            exempt.insert((schema.to_string(), table.to_string()));
+        }
 
         if let Some(row) = row.filter(|r| r.skips(mode)) {
             if let Some(age) = candidate
@@ -3889,11 +4005,77 @@ pub async fn apply_table_policy<T: PolicyTarget>(
                 ),
             );
         }
+        // Dry-run and read mode never reach the run loops' SET, so report it here.
+        if (policy.dry_run || !enforce)
+            && !at_ceiling
+            && let (Some(row), Some(baseline)) = (row, policies.baseline)
+        {
+            for setting in policy::session_settings(row, baseline, policies.escalate) {
+                logger.log(
+                    LogLevel::Info,
+                    &format!(
+                        "{prefix}set {} = {} for \"{schema}\".\"{table}\" ({})",
+                        setting.name,
+                        setting.value,
+                        row.source()
+                    ),
+                );
+            }
+        }
         kept.push((if enforce { priority } else { 0 }, candidate));
     }
 
     kept.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     kept.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// The threshold to discover bloat candidates with: lower than the global one
+/// only when an enforced, escalating row asks for it.
+pub fn bloat_discovery_threshold(policies: &TablePolicies, global: f64) -> f64 {
+    if policies.mode != PolicyMode::Enforce {
+        return global;
+    }
+    policies
+        .rows
+        .iter()
+        .map(|r| policy::bloat_threshold(Some(r), global, policies.escalate))
+        .fold(global, f64::min)
+}
+
+/// Hold each candidate to its own bloat threshold, then apply `--limit`.
+pub fn apply_bloat_thresholds(
+    policies: &TablePolicies,
+    mut candidates: Vec<BloatTableInfo>,
+    global: f64,
+    limit: i64,
+    logger: &Logger,
+) -> Vec<BloatTableInfo> {
+    let enforce = policies.mode == PolicyMode::Enforce;
+    candidates.retain(|t| {
+        let row = policy::resolve(&policies.rows, &t.schema_name, &t.table_name);
+        let threshold = policy::bloat_threshold(row, global, policies.escalate);
+        let total = (t.n_live_tup + t.n_dead_tup).max(1);
+        let pct = 100.0 * t.n_dead_tup as f64 / total as f64;
+        if pct >= threshold {
+            return true;
+        }
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "{}\"{}\".\"{}\" is below its bloat threshold ({pct:.1}% < {threshold}%)",
+                if enforce {
+                    ""
+                } else {
+                    "[policy read] would exclude: "
+                },
+                t.schema_name,
+                t.table_name
+            ),
+        );
+        !enforce
+    });
+    candidates.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    candidates
 }
 
 /// `--also-tables` runs regardless of policy; say so when policy said skip.
