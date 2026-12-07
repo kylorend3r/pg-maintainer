@@ -90,6 +90,35 @@ A table with `autovacuum_enabled = false` is maintained only if something else r
 - Disabling autovacuum on a table also disables autoanalyze. Anti-wraparound autovacuum still runs at `autovacuum_freeze_max_age`.
 - `--skip-autovacuum-disabled-check` turns the report and the labels off.
 
+### Reading the logbook
+
+Two views in `maintainer_logbook` summarise the history. They are created when pg-maintainer prepares the logbook.
+
+| View | One row per | Columns |
+|---|---|---|
+| `v_table_health` | table with an attempt in the last 30 days | `attempts`, `ok`, `errors`, `cancelled`, `last_maintained_at`, `last_status`, `avg_ms_last3`, `avg_ms_before`, `avg_dead_before`, `no_effect` |
+| `v_repeat_offenders` | table picked by `prevent-bloat` or `needs-vacuum` on 5 or more days of the last 14 | `days_flagged`, `times_selected`, `errors`, `no_effect`, `avg_dead_before`, `last_seen`, `pattern` |
+
+```sql
+SELECT schema_name, table_name, days_flagged, pattern
+FROM maintainer_logbook.v_repeat_offenders
+ORDER BY days_flagged DESC;
+```
+
+`pattern` is `recurring failure`, `vacuum not effective: check the xmin horizon`, or `recurring bloat: candidate for per-table autovacuum tuning`.
+
+No grants are made automatically. For reporting roles:
+
+```sql
+GRANT USAGE ON SCHEMA maintainer_logbook TO reporting;
+GRANT SELECT ON maintainer_logbook.v_table_health, maintainer_logbook.v_repeat_offenders TO reporting;
+```
+
+- Dead-tuple numbers are estimates, so `no_effect` is a hint.
+- Only attempted tables are logged (not lock-timeout skips), so a table missing from the views is not necessarily healthy.
+- Rows written before 3.1.0 have their insert time in `run_started_at`.
+- The logbook has no retention and keeps growing.
+
 ### Connection loss
 
 If the connection to the server dies mid-run (the backend is terminated, the server restarts or crashes, the network drops), pg-maintainer stops immediately instead of counting a failure for every remaining table. It logs one error naming the operation, table and position, flushes the log file, and exits with code 3:

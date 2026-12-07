@@ -630,3 +630,59 @@ async fn test_autovacuum_disabled_inventory_reports_scope() {
     .map(|(t, s)| (t.to_string(), s.to_string()));
     assert_eq!(found, expected);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL at 127.0.0.1:5432 (pgm_test)"]
+async fn test_logbook_views_classify_repeat_offenders() {
+    let (client, connection) = tokio_postgres::connect(
+        "host=127.0.0.1 port=5432 user=pgm_test password=pgm_test dbname=pgm_test",
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    pg_maintainer::schema::ensure_logbook_schema(&client)
+        .await
+        .unwrap();
+    // Six days per table: always failing, never effective, and effective.
+    client
+        .batch_execute(
+            "BEGIN;
+             INSERT INTO maintainer_logbook.maintenance_logbook
+               (schema_name, table_name, operation, mode, status, dead_tuples_before,
+                dead_tuples_removed, duration_ms, logged_at, run_started_at)
+             SELECT 'view_test', t.name, 'VACUUM', 'needs-vacuum', t.status, 100, t.removed,
+                    10, now() - make_interval(days => d), now()
+             FROM (VALUES ('failing', 'error', 0), ('stuck', 'success', 0),
+                          ('bloating', 'success', 90)) AS t(name, status, removed),
+                  generate_series(0, 5) AS d;",
+        )
+        .await
+        .unwrap();
+    let rows = client
+        .query(
+            "SELECT o.table_name::text, o.pattern, h.attempts
+             FROM maintainer_logbook.v_repeat_offenders o
+             JOIN maintainer_logbook.v_table_health h USING (schema_name, table_name)
+             WHERE schema_name = 'view_test' ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    client.batch_execute("ROLLBACK").await.unwrap();
+
+    let found: Vec<(String, String, i64)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let expected = [
+        (
+            "bloating",
+            "recurring bloat: candidate for per-table autovacuum tuning",
+        ),
+        ("failing", "recurring failure"),
+        ("stuck", "vacuum not effective: check the xmin horizon"),
+    ]
+    .map(|(t, p)| (t.to_string(), p.to_string(), 6));
+    assert_eq!(found, expected);
+}
