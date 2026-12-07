@@ -8,6 +8,7 @@ use pg_maintainer::connection::{self, ConnectionConfig};
 use pg_maintainer::deadline::{self, DeadlineMode};
 use pg_maintainer::logging::{LogLevel, Logger};
 use pg_maintainer::operations;
+use pg_maintainer::policy::PolicyMode;
 use pg_maintainer::types::{LogFormat, LogRotation, Mode, OrderBy, ShutdownMode, SslMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -355,6 +356,24 @@ struct Args {
     #[arg(long, help = "Skip the report of tables with autovacuum disabled")]
     skip_autovacuum_disabled_check: bool,
 
+    // ── Table policy ─────────────────────────────────────────────────────────
+    /// Per-table skip/priority from maintainer_logbook.table_policy: off, read
+    /// (log decisions only) or enforce.
+    #[arg(
+        long,
+        value_enum,
+        help = "Per-table policy: off | read | enforce (default: off)"
+    )]
+    policy_mode: Option<PolicyMode>,
+
+    /// A policy skip lapses this many days after its row was created.
+    #[arg(
+        long,
+        value_name = "DAYS",
+        help = "Longest a policy row can skip a table, in days (default: 14)"
+    )]
+    policy_max_skip_days: Option<i32>,
+
     // ── Explicit table list ──────────────────────────────────────────────────
     /// Schema-qualified tables to VACUUM (ANALYZE) after the selected modes finish,
     /// in addition to them. Unconditional: no discovery criteria apply.
@@ -501,6 +520,8 @@ struct Config {
     max_replica_lag_wait_seconds: Option<u64>,
     skip_xmin_horizon_check: Option<bool>,
     xmin_horizon_warn_age: Option<i64>,
+    policy_mode: Option<PolicyMode>,
+    policy_max_skip_days: Option<i32>,
     skip_autovacuum_disabled_check: Option<bool>,
     also_tables: Option<Vec<String>>,
     sslmode: Option<String>,
@@ -704,6 +725,12 @@ fn merge_config(file: Config, mut args: Args) -> Args {
     }
     if !args.skip_autovacuum_disabled_check {
         args.skip_autovacuum_disabled_check = file.skip_autovacuum_disabled_check.unwrap_or(false);
+    }
+    if args.policy_mode.is_none() {
+        args.policy_mode = file.policy_mode;
+    }
+    if args.policy_max_skip_days.is_none() {
+        args.policy_max_skip_days = file.policy_max_skip_days;
     }
     if args.also_tables.is_none() {
         args.also_tables = file.also_tables;
@@ -968,6 +995,17 @@ async fn run() -> Result<u8> {
         let budget = d.at.timestamp().duration_since(launched_at.timestamp());
         launched + budget.unsigned_abs()
     });
+
+    let policy_mode = args.policy_mode.unwrap_or_default();
+    let policy_max_skip_days = args.policy_max_skip_days.unwrap_or(14);
+    if policy_max_skip_days < 1 {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::ValueValidation,
+                "--policy-max-skip-days must be at least 1",
+            )
+            .exit();
+    }
 
     // Validate: need either --schema or --discover-all-schemas
     if args.schema.is_none() && !args.discover_all_schemas {
@@ -1688,6 +1726,19 @@ async fn run() -> Result<u8> {
         parallel: args.vacuum_parallel,
     };
 
+    // The policy table is created and read only when policy is enabled.
+    if policy_mode != PolicyMode::Off
+        && let Err(e) = pg_maintainer::schema::ensure_policy_table(&client).await
+    {
+        logger.log(
+            LogLevel::Warning,
+            &format!("Could not create the table policy table: {e}"),
+        );
+    }
+    let policies =
+        operations::load_table_policies(&client, policy_mode, policy_max_skip_days, &logger).await;
+    operations::warn_policy_on_explicit_tables(&policies, &also_tables, &logger);
+
     let mut already_handled: HashSet<(String, String)> = HashSet::new();
     let mut already_vacuumed: HashSet<(String, String)> = HashSet::new();
     let mut already_analyzed: HashSet<(String, String)> = HashSet::new();
@@ -1717,6 +1768,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query never-vacuumed tables")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "never-vacuumed",
+            "VACUUM",
+            run_policy,
+            &logger,
+        )
+        .await;
         for t in &candidates {
             already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
             already_vacuumed.insert((t.schema_name.clone(), t.table_name.clone()));
@@ -1768,6 +1829,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query never-analyzed tables")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "never-analyzed",
+            "ANALYZE",
+            run_policy,
+            &logger,
+        )
+        .await;
         for t in &candidates {
             already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
             already_analyzed.insert((t.schema_name.clone(), t.table_name.clone()));
@@ -1818,6 +1889,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query wraparound candidates")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "prevent-wraparound",
+            "FREEZE",
+            run_policy,
+            &logger,
+        )
+        .await;
         for t in &candidates {
             already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
             already_vacuumed.insert((t.schema_name.clone(), t.table_name.clone()));
@@ -1877,6 +1958,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query bloat candidates")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "prevent-bloat",
+            "VACUUM",
+            run_policy,
+            &logger,
+        )
+        .await;
         let summary = operations::run_bloat_vacuum(
             &client,
             &candidates,
@@ -2061,6 +2152,16 @@ async fn run() -> Result<u8> {
             );
         }
 
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "needs-vacuum",
+            "VACUUM",
+            run_policy,
+            &logger,
+        )
+        .await;
         let summary = operations::run_needs_vacuum(
             &client,
             &candidates,
@@ -2121,6 +2222,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query vacuum-overdue candidates")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "vacuum-overdue",
+            "VACUUM",
+            run_policy,
+            &logger,
+        )
+        .await;
         let summary = operations::run_vacuum_overdue(
             &client,
             &candidates,
@@ -2177,6 +2288,16 @@ async fn run() -> Result<u8> {
         )
         .await
         .context("Failed to query analyze-overdue candidates")?;
+        let candidates = operations::apply_table_policy(
+            &client,
+            &policies,
+            candidates,
+            "analyze-overdue",
+            "ANALYZE",
+            run_policy,
+            &logger,
+        )
+        .await;
         let summary = operations::run_analyze_overdue(
             &client,
             &candidates,

@@ -6,6 +6,7 @@ pub mod deadline;
 pub mod dsn;
 pub mod logging;
 pub mod operations;
+pub mod policy;
 pub mod queries;
 pub mod schema;
 pub mod shutdown;
