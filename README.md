@@ -112,7 +112,17 @@ VALUES ('public', 'outbox%', true, 10, 'hot queue tables');
 - Tables in `--also-tables` run anyway, with a warning.
 - Enforced skips are logged with status `policy_skip`; the logbook views do not count them.
 - If the table cannot be read, a warning is logged and global settings apply.
-- The tuning columns (`bloat_threshold_pct`, cost, parallel, lock timeout) are **not applied yet**.
+- Tuning columns (below) are set around that table's statement and restored afterwards.
+
+| Column | Without `--policy-allow-escalation`, a row may only |
+|---|---|
+| `bloat_threshold_pct` | raise it (`prevent-bloat` only) |
+| `vacuum_cost_delay_ms` | raise it |
+| `vacuum_cost_limit` | lower it |
+| `lock_timeout_ms` | lower it |
+| `vacuum_parallel` | lower it (never raised, even with escalation) |
+
+Tables at the wraparound ceiling get no overrides.
 - Anyone with write access to the table can influence maintenance, so grant it deliberately.
 
 ### Reading the logbook
@@ -405,6 +415,7 @@ Every option except `--config` has a TOML key of the same name.
 | `--skip-autovacuum-disabled-check` | Disable the autovacuum-disabled report | `false` | `skip-autovacuum-disabled-check` |
 | `--policy-mode` | Per-table policy: `off`, `read`, `enforce` | `off` | `policy-mode` |
 | `--policy-max-skip-days` | Longest a policy row can skip a table | `14` | `policy-max-skip-days` |
+| `--policy-allow-escalation` | Let policy rows be more aggressive than the run | `false` | `policy-allow-escalation` |
 | `--also-tables` | `schema.table` list to `VACUUM (ANALYZE)` | none | `also-tables` |
 | `--sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `disable` | `sslmode` |
 | `--ssl-ca-cert` | CA certificate (PEM) | none | `ssl-ca-cert` |

@@ -26,6 +26,8 @@ pub struct RunPolicy {
     pub lock_timeout_retry_delay_ms: u64,
     /// Written to every logbook row, so rows can be grouped into runs.
     pub run_started_at: std::time::SystemTime,
+    /// Per-table session overrides (policy enforce mode).
+    pub tuning: Option<&'static crate::policy::SessionTuning>,
     /// No new table is started after this instant.
     pub deadline: Option<std::time::Instant>,
 }

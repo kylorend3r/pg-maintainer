@@ -374,6 +374,10 @@ struct Args {
     )]
     policy_max_skip_days: Option<i32>,
 
+    /// Let policy rows be more aggressive than the run's own settings.
+    #[arg(long, help = "Allow policy rows to be more aggressive than the run")]
+    policy_allow_escalation: bool,
+
     // ── Explicit table list ──────────────────────────────────────────────────
     /// Schema-qualified tables to VACUUM (ANALYZE) after the selected modes finish,
     /// in addition to them. Unconditional: no discovery criteria apply.
@@ -522,6 +526,7 @@ struct Config {
     xmin_horizon_warn_age: Option<i64>,
     policy_mode: Option<PolicyMode>,
     policy_max_skip_days: Option<i32>,
+    policy_allow_escalation: Option<bool>,
     skip_autovacuum_disabled_check: Option<bool>,
     also_tables: Option<Vec<String>>,
     sslmode: Option<String>,
@@ -725,6 +730,9 @@ fn merge_config(file: Config, mut args: Args) -> Args {
     }
     if !args.skip_autovacuum_disabled_check {
         args.skip_autovacuum_disabled_check = file.skip_autovacuum_disabled_check.unwrap_or(false);
+    }
+    if !args.policy_allow_escalation {
+        args.policy_allow_escalation = file.policy_allow_escalation.unwrap_or(false);
     }
     if args.policy_mode.is_none() {
         args.policy_mode = file.policy_mode;
@@ -1706,7 +1714,7 @@ async fn run() -> Result<u8> {
 
     let start = std::time::Instant::now();
 
-    let run_policy = pg_maintainer::types::RunPolicy {
+    let mut run_policy = pg_maintainer::types::RunPolicy {
         dry_run: args.dry_run,
         force: args.force,
         skip_active_vacuum: args.skip_active_vacuum,
@@ -1716,6 +1724,7 @@ async fn run() -> Result<u8> {
         lock_timeout_retry_delay_ms: args.lock_timeout_retry_delay_ms,
         deadline: deadline_instant,
         run_started_at,
+        tuning: None,
     };
 
     let vacuum_opts = pg_maintainer::types::VacuumOptions {
@@ -1735,8 +1744,15 @@ async fn run() -> Result<u8> {
             &format!("Could not create the table policy table: {e}"),
         );
     }
-    let policies =
-        operations::load_table_policies(&client, policy_mode, policy_max_skip_days, &logger).await;
+    let policies = operations::load_table_policies(
+        &client,
+        policy_mode,
+        policy_max_skip_days,
+        args.policy_allow_escalation,
+        &logger,
+    )
+    .await;
+    run_policy.tuning = policies.tuning;
     operations::warn_policy_on_explicit_tables(&policies, &also_tables, &logger);
 
     let mut already_handled: HashSet<(String, String)> = HashSet::new();
@@ -1949,15 +1965,31 @@ async fn run() -> Result<u8> {
             &client,
             &schemas,
             table_filter,
-            args.bloat_threshold_pct,
+            operations::bloat_discovery_threshold(&policies, args.bloat_threshold_pct),
             pg_maintainer::config::DEFAULT_BLOAT_MIN_DEAD_TUP,
             min_bytes,
             max_bytes,
-            limit_n,
+            // With policy rows, --limit is applied after the per-table thresholds.
+            if policies
+                .rows
+                .iter()
+                .any(|r| r.bloat_threshold_pct.is_some())
+            {
+                i64::MAX
+            } else {
+                limit_n
+            },
             args.order_by,
         )
         .await
         .context("Failed to query bloat candidates")?;
+        let candidates = operations::apply_bloat_thresholds(
+            &policies,
+            candidates,
+            args.bloat_threshold_pct,
+            limit_n,
+            &logger,
+        );
         let candidates = operations::apply_table_policy(
             &client,
             &policies,

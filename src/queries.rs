@@ -948,7 +948,20 @@ pub const FIND_TABLE_POLICIES: &str = r#"
            CASE WHEN skip THEN
                to_char(LEAST(skip_until, created_at + make_interval(days => $1::int)), 'YYYY-MM-DD')
            END AS skip_ends,
-           skip_modes, priority, owner_team, reason
+           skip_modes, priority, bloat_threshold_pct, vacuum_cost_delay_ms, vacuum_cost_limit,
+           vacuum_parallel, lock_timeout_ms, owner_team, reason
     FROM maintainer_logbook.table_policy
     WHERE skip_until IS NULL OR skip_until > now()
 "#;
+
+/// The session settings that per-table overrides change, in their base units.
+pub const GET_TUNABLE_SETTINGS: &str = r#"
+    SELECT
+        (SELECT setting::float8 FROM pg_settings WHERE name = 'vacuum_cost_delay') AS cost_delay_ms,
+        (SELECT setting::bigint FROM pg_settings WHERE name = 'vacuum_cost_limit') AS cost_limit,
+        (SELECT setting::bigint FROM pg_settings
+          WHERE name = 'max_parallel_maintenance_workers') AS parallel_workers,
+        (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout') AS lock_timeout_ms
+"#;
+
+pub const SET_SESSION_SETTING: &str = "SELECT set_config($1, $2, false)";

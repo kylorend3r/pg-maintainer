@@ -143,6 +143,7 @@ silence-mode = false     # suppress terminal output; logs still written to file
 # Skip/priority rows in maintainer_logbook.table_policy.
 # policy-mode          = "off"      # off | read (log only) | enforce
 # policy-max-skip-days = 14         # a skip lapses this long after row creation
+# policy-allow-escalation = false   # true: rows may be more aggressive than the run
 
 # ── Autovacuum-disabled report ────────────────────────────────────────────────
 # skip-autovacuum-disabled-check = false     # set true to disable the report
