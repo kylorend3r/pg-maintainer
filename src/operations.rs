@@ -646,6 +646,11 @@ fn is_lock_timeout(err: &tokio_postgres::Error) -> bool {
 
 /// Skip message for a table whose lock could not be acquired within lock_timeout.
 fn lock_timeout_skip_message(policy: RunPolicy, schema: &str, table: &str) -> String {
+    if policy.lock_timeout_retries > 0 && deadline::passed(policy.deadline) {
+        return format!(
+            "Skipping \"{schema}\".\"{table}\" — deadline reached while retrying for its lock"
+        );
+    }
     let retries = if policy.lock_timeout_retries > 0 {
         format!(" after {} retries", policy.lock_timeout_retries)
     } else {
@@ -838,8 +843,15 @@ where
             Ok(result) => return Ok(result),
             Err(e) => e,
         };
-        if !is_lock_timeout(&err) || attempt >= policy.lock_timeout_retries || *shutdown_rx.borrow()
-        {
+        if !is_lock_timeout(&err) || attempt >= policy.lock_timeout_retries {
+            return Err(err);
+        }
+        // Retries cut short by the deadline leave this table as unfinished work.
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, 1);
+            return Err(err);
+        }
+        if *shutdown_rx.borrow() {
             return Err(err);
         }
         attempt += 1;
@@ -852,8 +864,17 @@ where
         );
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-            _ = shutdown_rx.changed() => return Err(err),
-            _ = deadline::wait(policy.deadline) => return Err(err),
+            // A hard deadline also signals shutdown; it is handled below.
+            _ = shutdown_rx.changed() => {
+                if !deadline::passed(policy.deadline) {
+                    return Err(err);
+                }
+            }
+            _ = deadline::wait(policy.deadline) => {}
+        }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, 1);
+            return Err(err);
         }
         delay_ms = delay_ms.saturating_mul(2);
     }
