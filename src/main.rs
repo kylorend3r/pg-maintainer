@@ -1063,7 +1063,9 @@ async fn run() -> Result<u8> {
     let effective_log_file = pg_maintainer::logging::rotated_log_path(
         &args.log_file,
         args.log_rotation,
-        chrono::Utc::now().date_naive(),
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date(),
     );
 
     let logger = Arc::new(Logger::new(
