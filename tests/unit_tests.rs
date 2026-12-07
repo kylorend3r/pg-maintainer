@@ -133,7 +133,7 @@ fn test_log_rotation_default_is_none() {
 
 #[test]
 fn test_rotated_log_path_none_passthrough() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("maintainer.log", LogRotation::None, date),
         "maintainer.log"
@@ -146,7 +146,7 @@ fn test_rotated_log_path_none_passthrough() {
 
 #[test]
 fn test_rotated_log_path_daily_filename_with_extension() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("maintainer.log", LogRotation::Daily, date),
         "maintainer-2026-09-13.log"
@@ -155,7 +155,7 @@ fn test_rotated_log_path_daily_filename_with_extension() {
 
 #[test]
 fn test_rotated_log_path_daily_filename_without_extension() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("maintainer", LogRotation::Daily, date),
         "maintainer-2026-09-13"
@@ -164,7 +164,7 @@ fn test_rotated_log_path_daily_filename_without_extension() {
 
 #[test]
 fn test_rotated_log_path_daily_absolute_path_with_directory() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("/var/log/pg/custom.log", LogRotation::Daily, date),
         "/var/log/pg/custom-2026-09-13.log"
@@ -173,7 +173,7 @@ fn test_rotated_log_path_daily_absolute_path_with_directory() {
 
 #[test]
 fn test_rotated_log_path_daily_absolute_path_without_extension() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("/var/log/pg/custom", LogRotation::Daily, date),
         "/var/log/pg/custom-2026-09-13"
@@ -182,7 +182,7 @@ fn test_rotated_log_path_daily_absolute_path_without_extension() {
 
 #[test]
 fn test_rotated_log_path_daily_relative_directory() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let date = jiff::civil::date(2026, 9, 13);
     assert_eq!(
         rotated_log_path("logs/app.log", LogRotation::Daily, date),
         "logs/app-2026-09-13.log"
