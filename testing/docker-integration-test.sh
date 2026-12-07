@@ -116,67 +116,35 @@ main() {
 
   # Create logs directory
   mkdir -p logs
+  rm -f logs/mode-*.dry.log logs/avd.dry.log logs/full-run.log logs/post-run.dry.log
 
   # Step 6: Dry-run test for each mode
   log_info "Running dry-run tests for each mode..."
 
-  for mode in never-vacuumed never-analyzed wraparound bloated stale-stats; do
-    log_info "Testing mode: ${mode}"
-    "${binary}" \
-      --discover-all-schemas \
-      --mode "${mode}" \
-      --wraparound-min-age "${WRAPAROUND_MIN_AGE}" \
-      --dry-run \
-      --log-file "logs/mode-${mode}.dry.log"
+  ALL_MODES="never-vacuumed,never-analyzed,prevent-wraparound,prevent-bloat,needs-vacuum,vacuum-overdue,analyze-overdue"
+  common=(--discover-all-schemas --wraparound-min-age "${WRAPAROUND_MIN_AGE}"
+    --vacuum-older-than-days 1 --analyze-older-than-days 1)
 
-    # Validate that appropriate tables appear in dry-run
-    case "${mode}" in
-      never-vacuumed)
-        if ! grep -q "never_maintained\|pgbench_" "logs/mode-${mode}.dry.log"; then
-          log_warn "Expected to find candidate tables in never-vacuumed mode"
-        fi
-        ;;
-      never-analyzed)
-        if ! grep -q "never_maintained\|pgbench_" "logs/mode-${mode}.dry.log"; then
-          log_warn "Expected to find candidate tables in never-analyzed mode"
-        fi
-        ;;
-      wraparound)
-        # All tables should appear since we set --wraparound-min-age low
-        if [ $(wc -l < "logs/mode-${mode}.dry.log") -lt 5 ]; then
-          log_warn "Expected more output in wraparound mode with low wraparound threshold"
-        fi
-        ;;
-      bloated)
-        # pgbench_branches and pgbench_tellers should show high bloat
-        if ! grep -q "pgbench_branches\|pgbench_tellers" "logs/mode-${mode}.dry.log"; then
-          log_warn "Expected pgbench_branches/tellers in bloated mode"
-        fi
-        ;;
-      stale-stats)
-        # After pgbench workload, should find candidates
-        if [ $(wc -l < "logs/mode-${mode}.dry.log") -lt 5 ]; then
-          log_warn "Expected some output in stale-stats mode after pgbench workload"
-        fi
-        ;;
-    esac
+  for mode in ${ALL_MODES//,/ }; do
+    log_info "Testing mode: ${mode}"
+    "${binary}" "${common[@]}" --mode "${mode}" --dry-run --log-file "logs/mode-${mode}.dry.log"
   done
 
-  # Step 7: Full run (all modes together)
-  log_info "Running full maintenance (all modes)..."
-  "${binary}" \
-    --discover-all-schemas \
-    --wraparound-min-age "${WRAPAROUND_MIN_AGE}" \
-    --dry-run \
-    --log-file "logs/full-run.dry.log"
+  log_info "Checking the autovacuum-disabled report..."
+  docker compose -f "${COMPOSE_FILE}" exec -T postgres psql -U pgm_test -d pgm_test -q \
+    -c "CREATE TABLE public.avd_check (id int) WITH (autovacuum_enabled = off)"
+  "${binary}" "${common[@]}" --mode needs-vacuum --dry-run --log-file "logs/avd.dry.log"
+  grep -q 'Autovacuum disabled (table): "public"."avd_check"' logs/avd.dry.log || {
+    log_error "avd_check missing from the autovacuum-disabled report"
+    exit 1
+  }
 
-  # Step 8: Post-run dry-run (should be empty or minimal)
-  log_info "Running post-maintenance dry-run (should be empty)..."
-  "${binary}" \
-    --discover-all-schemas \
-    --wraparound-min-age "${WRAPAROUND_MIN_AGE}" \
-    --dry-run \
-    --log-file "logs/post-run.dry.log"
+  # Step 7: Real run of all modes, then a dry-run of what is left
+  log_info "Running full maintenance (all modes)..."
+  "${binary}" "${common[@]}" --mode "${ALL_MODES}" --log-file "logs/full-run.log"
+
+  log_info "Running post-maintenance dry-run..."
+  "${binary}" "${common[@]}" --mode "${ALL_MODES}" --dry-run --log-file "logs/post-run.dry.log"
 
   # Summary
   log_info "Test completed successfully!"
