@@ -32,6 +32,17 @@ mode = ["never-vacuumed", "never-analyzed", "prevent-wraparound", "prevent-bloat
                              # required — every mode is opt-in, none run unless listed here
                              # (or passed via --mode, which takes precedence over this file)
 
+# order-by = "size"            # size | last-maintained (default: severity-based)
+
+# ── Overdue modes ────────────────────────────────────────────────────────────
+# Each is required when its mode is listed above; no default.
+# vacuum-older-than-days  = 30  # vacuum-overdue
+# analyze-older-than-days = 7   # analyze-overdue
+
+# ── Timeouts ─────────────────────────────────────────────────────────────────
+# statement-timeout-seconds = 0   # per VACUUM/ANALYZE; 0 = unbounded (default)
+# connect-timeout-seconds   = 10  # TCP connect timeout (default: 10)
+
 # ── Bloat detection (prevent-bloat mode) ─────────────────────────────────────
 bloat-threshold-pct = 80.0   # flag tables with > this % dead tuples
 

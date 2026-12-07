@@ -1,6 +1,6 @@
 # pg-maintainer
 
-A single-threaded PostgreSQL table maintenance tool written in Rust. It runs five sequential maintenance phases against one or more schemas, targeting only the tables that actually need work. **Requires PostgreSQL 14+.**
+A single-threaded PostgreSQL table maintenance tool written in Rust. It runs up to eight sequential phases (seven opt-in modes, plus an optional explicit table list) against one or more schemas, targeting only the tables that actually need work. **Requires PostgreSQL 14+.**
 
 ![pg-maintainer dry-run demo](docs/pg-maintainer-demo.gif)
 
@@ -26,6 +26,7 @@ A single-threaded PostgreSQL table maintenance tool written in Rust. It runs fiv
 - [Maintenance Modes](#maintenance-modes)
 - [Installation](#installation)
 - [Usage](#usage)
+- [CLI reference](#cli-reference)
 - [Environment Variables](#environment-variables)
 - [Config File](#config-file)
 - [License](#license)
@@ -240,6 +241,96 @@ What `PARALLEL` does and does not do:
 - Expect a benefit on large tables with many indexes, not on heap-dominated tables with 0 or 1 indexes.
 
 Cost-based throttling (`--gentle`, `--vacuum-cost-delay-ms`) shares one budget across all workers, so extra workers do not speed up a throttled run.
+
+### Replica-lag gating
+
+`--max-replica-lag-seconds` holds maintenance while a streaming standby is behind:
+
+```bash
+pg-maintainer -d mydb -s public --mode needs-vacuum --max-replica-lag-seconds 30
+```
+
+- Lag is each standby's replay lag from `pg_stat_replication`, checked before each table.
+- While the lag is above the threshold the table waits, for at most `--max-replica-lag-wait-seconds` (default 300). Then it is skipped. `0` skips immediately.
+- The role needs `pg_read_all_stats` (granted by `pg_monitor`). Without it, a warning is logged and gating is disabled for the run.
+- With no streaming replicas, gating is disabled for the run.
+- `--dry-run` reports that it would wait, without waiting.
+
+### Explicit tables (`--also-tables`)
+
+`--also-tables` runs `VACUUM (VERBOSE, ANALYZE)` on the listed tables after the selected modes:
+
+```bash
+pg-maintainer -d mydb -s public --mode needs-vacuum --also-tables public.orders,public.customers
+```
+
+- Names must be schema-qualified. No discovery thresholds apply.
+- `--mode` is still required.
+- A table already handled by an earlier phase is skipped.
+- Active-vacuum handling, replica-lag gating, lock timeout and `--dry-run` apply as in the modes.
+
+## CLI reference
+
+Every option except `--config` has a TOML key of the same name.
+
+| Option | Purpose | Default | TOML key |
+|---|---|---|---|
+| `--dsn` | Connection string (URI or libpq keywords) | `PG_DSN` | `dsn` |
+| `--host` | Server host (`-H`) | `PG_HOST`, else `localhost` | `host` |
+| `--port` | Server port (`-p`) | `PG_PORT`, else `5432` | `port` |
+| `--database` | Database name (`-d`) | `PG_DATABASE`, else `postgres` | `database` |
+| `--username` | Role name (`-U`) | `PG_USER`, else `postgres` | `username` |
+| `--password` | Password (`-P`); visible in process lists | see [Environment Variables](#environment-variables) | `password` |
+| `--schema` | Comma-separated schemas (`-s`) | none | `schema` |
+| `--discover-all-schemas` | Maintain every user schema | `false` | `discover-all-schemas` |
+| `--table` | Limit maintenance to one table name (`-t`) | none | `table` |
+| `--dry-run` | Show actions without executing them (`-f`) | `false` | `dry-run` |
+| `--mode` | Modes to run, comma-separated | required | `mode` |
+| `--force` | Terminate a conflicting manual VACUUM | `false` | `force` |
+| `--skip-active-vacuum` | Never terminate a conflicting VACUUM; skip the table | `false` | `skip-active-vacuum` |
+| `--limit` | Top N candidate tables per mode | no limit | `limit` |
+| `--order-by` | Candidate order: `size`, `last-maintained` | severity-based | `order-by` |
+| `--vacuum-older-than-days` | Age for `vacuum-overdue` | none (required by the mode) | `vacuum-older-than-days` |
+| `--analyze-older-than-days` | Age for `analyze-overdue` | none (required by the mode) | `analyze-older-than-days` |
+| `--bloat-threshold-pct` | Dead-tuple percentage for `prevent-bloat` | `80` | `bloat-threshold-pct` |
+| `--vacuum-threshold` | Dead-tuple floor for `needs-vacuum` | server setting | `vacuum-threshold` |
+| `--vacuum-scale-factor` | Scale factor for `needs-vacuum` | server setting | `vacuum-scale-factor` |
+| `--min-table-size-gb` | Exclude smaller tables | no floor | `min-table-size-gb` |
+| `--max-table-size-gb` | Exclude larger tables | no ceiling | `max-table-size-gb` |
+| `--wraparound-min-age` | XID age for `prevent-wraparound` | `200000000` | `wraparound-min-age` |
+| `--wraparound-pct` | Same threshold as % of `autovacuum_freeze_max_age`; overrides the age | none | `wraparound-pct` |
+| `--maintenance-work-mem-gb` | Session `maintenance_work_mem` (`-w`), max 32 | `1` | `maintenance-work-mem-gb` |
+| `--vacuum-cost-delay-ms` | Session `vacuum_cost_delay`, 0-100 | server setting | `vacuum-cost-delay-ms` |
+| `--vacuum-cost-limit` | Session `vacuum_cost_limit`, 1-10000 | server setting | `vacuum-cost-limit` |
+| `--gentle` | Throttle preset: delay 10ms, limit 200 | `false` | `gentle` |
+| `--lock-timeout-ms` | Session `lock_timeout`, 1-60000 | `10` | `lock-timeout-ms` |
+| `--lock-timeout-retries` | Retries after a lock timeout | `0` | `lock-timeout-retries` |
+| `--lock-timeout-retry-delay-ms` | First retry delay; doubles each time | `50` | `lock-timeout-retry-delay-ms` |
+| `--shutdown-mode` | `finish`, `cancel` or `terminate` on a signal | `cancel` | `shutdown-mode` |
+| `--shutdown-grace-seconds` | Wait between cancel and terminate, 1-300 | `10` | `shutdown-grace-seconds` |
+| `--max-replica-lag-seconds` | Replay lag above which tables are held | no gating | `max-replica-lag-seconds` |
+| `--max-replica-lag-wait-seconds` | Per-table wait budget; 0 skips at once | `300` | `max-replica-lag-wait-seconds` |
+| `--skip-xmin-horizon-check` | Disable the vacuum-horizon check | `false` | `skip-xmin-horizon-check` |
+| `--xmin-horizon-warn-age` | XID age at which horizon blockers warn | `1000000` | `xmin-horizon-warn-age` |
+| `--also-tables` | `schema.table` list to `VACUUM (ANALYZE)` | none | `also-tables` |
+| `--sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `disable` | `sslmode` |
+| `--ssl-ca-cert` | CA certificate (PEM) | none | `ssl-ca-cert` |
+| `--ssl-client-cert` | Client certificate (PEM); needs the key | none | `ssl-client-cert` |
+| `--ssl-client-key` | Client private key (PEM); needs the certificate | none | `ssl-client-key` |
+| `--log-file` | Log file path (`-l`) | `maintainer.log` | `log-file` |
+| `--log-format` | `text` or `json` | `text` | `log-format` |
+| `--log-rotation` | `none` or `daily` | `none` | `log-rotation` |
+| `--silence-mode` | No terminal output; the log file is still written | `false` | `silence-mode` |
+| `--statement-timeout-seconds` | Timeout per VACUUM/ANALYZE; 0 is unbounded | `0` | `statement-timeout-seconds` |
+| `--connect-timeout-seconds` | TCP connect timeout | `10` | `connect-timeout-seconds` |
+| `--vacuum-truncate` | `true`/`false`: truncate empty trailing pages | `true` | `vacuum-truncate` |
+| `--vacuum-disable-page-skipping` | Add `DISABLE_PAGE_SKIPPING` | `false` | `vacuum-disable-page-skipping` |
+| `--vacuum-skip-locked` | Add `SKIP_LOCKED` | `false` | `vacuum-skip-locked` |
+| `--vacuum-index-cleanup` | `true`/`false`: force `INDEX_CLEANUP` | PostgreSQL decides | `vacuum-index-cleanup` |
+| `--vacuum-parallel` | Add `PARALLEL N`, 0-1024 | omitted | `vacuum-parallel` |
+| `--config` | TOML config file (`-C`) | none | — |
+| `--help` | Print help (`-h`) | — | — |
+| `--version` | Print version (`-V`) | — | — |
 
 ## Environment Variables
 
