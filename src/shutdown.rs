@@ -16,22 +16,53 @@ use crate::queries;
 use crate::types::{ShutdownMode, SslMode};
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_postgres::Client;
 
-/// Set as soon as the first shutdown signal arrives. Read by `main` to decide
-/// the final exit code, since a cancelled/terminated session produces errors
-/// that are expected rather than failures.
-static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Why the run is stopping early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StopReason {
+    Signal = 1,
+    Deadline = 2,
+}
 
+/// 0 while running, otherwise a `StopReason`. Read by `main` to decide the
+/// final exit code, since a cancelled/terminated session produces errors that
+/// are expected rather than failures.
+static STOP_REASON: AtomicU8 = AtomicU8::new(0);
+
+fn record(cell: &AtomicU8, reason: StopReason) {
+    match reason {
+        // A signal always wins, so an interrupted run still exits 130.
+        StopReason::Signal => cell.store(reason as u8, Ordering::SeqCst),
+        StopReason::Deadline => {
+            let _ = cell.compare_exchange(0, reason as u8, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+}
+
+fn read(cell: &AtomicU8) -> Option<StopReason> {
+    match cell.load(Ordering::SeqCst) {
+        1 => Some(StopReason::Signal),
+        2 => Some(StopReason::Deadline),
+        _ => None,
+    }
+}
+
+/// Record that a shutdown signal arrived.
 pub fn mark_requested() {
-    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    record(&STOP_REASON, StopReason::Signal);
 }
 
 pub fn is_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+    stop_reason().is_some()
+}
+
+pub fn stop_reason() -> Option<StopReason> {
+    read(&STOP_REASON)
 }
 
 /// Exit code for a fatal error: 130 if a shutdown was requested (the errors are
@@ -404,5 +435,21 @@ mod tests {
         );
         assert!("kill".parse::<ShutdownMode>().is_err());
         assert_eq!(ShutdownMode::default(), ShutdownMode::Cancel);
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+
+    #[test]
+    fn signal_overrides_deadline_but_not_the_reverse() {
+        let cell = AtomicU8::new(0);
+        assert_eq!(read(&cell), None);
+        record(&cell, StopReason::Deadline);
+        assert_eq!(read(&cell), Some(StopReason::Deadline));
+        record(&cell, StopReason::Signal);
+        record(&cell, StopReason::Deadline);
+        assert_eq!(read(&cell), Some(StopReason::Signal));
     }
 }

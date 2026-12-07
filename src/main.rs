@@ -815,7 +815,8 @@ async fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::from(pg_maintainer::shutdown::exit_code(
                 &e,
-                pg_maintainer::shutdown::is_requested(),
+                pg_maintainer::shutdown::stop_reason()
+                    == Some(pg_maintainer::shutdown::StopReason::Signal),
             ))
         }
     }
