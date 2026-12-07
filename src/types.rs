@@ -24,6 +24,8 @@ pub struct RunPolicy {
     pub lock_timeout_retries: u32,
     /// Delay before the first retry; doubles after each subsequent retry.
     pub lock_timeout_retry_delay_ms: u64,
+    /// No new table is started after this instant.
+    pub deadline: Option<std::time::Instant>,
 }
 
 /// Session-scoped I/O throttling settings (`vacuum_cost_delay`/`vacuum_cost_limit`).
@@ -560,6 +562,7 @@ pub enum LagGateVerdict {
     Proceed,
     SkipTable,
     ShutdownRequested,
+    DeadlineReached,
 }
 
 /// Per-table replication-lag gate: thresholds plus the run-scoped state it

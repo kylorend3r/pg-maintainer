@@ -2315,3 +2315,32 @@ fn test_skip_autovacuum_disabled_check_flag_is_accepted() {
         .assert()
         .success();
 }
+
+// ── Run deadline ────────────────────────────────────────────────────────────
+
+#[test]
+fn test_invalid_deadline_values_are_usage_errors() {
+    for args in [
+        ["--max-runtime-minutes", "0"],
+        ["--max-runtime-minutes", "1441"],
+        ["--stop-at", "25:00"],
+        ["--stop-at", "2000-01-01T00:00:00Z"],
+    ] {
+        Command::cargo_bin("pg-maintainer")
+            .unwrap()
+            .args(["--schema", "public", "--mode", "prevent-bloat"])
+            .args(args)
+            .assert()
+            .code(2);
+    }
+}
+
+#[test]
+fn test_hard_deadline_rejects_shutdown_mode_finish() {
+    Command::cargo_bin("pg-maintainer")
+        .unwrap()
+        .args(["--schema", "public", "--mode", "prevent-bloat"])
+        .args(["--deadline-mode", "hard", "--shutdown-mode", "finish"])
+        .assert()
+        .code(2);
+}
