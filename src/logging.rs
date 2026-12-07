@@ -36,6 +36,7 @@ pub struct LogContext<'a> {
     pub duration_secs: Option<f64>,
     pub xid_age: Option<i64>,
     pub error: Option<&'a str>,
+    pub autovacuum_disabled: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -57,6 +58,8 @@ struct LogEvent<'a> {
     xid_age: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autovacuum_disabled: Option<bool>,
 }
 
 /// Computes the effective log file path for a given rotation strategy and date.
@@ -165,6 +168,7 @@ impl Logger {
                 duration_secs: ctx.duration_secs,
                 xid_age: ctx.xid_age,
                 error: ctx.error,
+                autovacuum_disabled: ctx.autovacuum_disabled,
             };
             format!(
                 "{}\n",
@@ -212,6 +216,7 @@ impl Logger {
                 duration_secs: None,
                 xid_age: None,
                 error: None,
+                autovacuum_disabled: None,
             };
             format!(
                 "{}\n",

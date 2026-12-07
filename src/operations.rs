@@ -1,10 +1,11 @@
+use crate::config::{AUTOVACUUM_DISABLED_LIST_CAP, AUTOVACUUM_DISABLED_XID_AGE};
 use crate::db_error::{self, ConnectionLost};
 use crate::logging::{LogContext, LogLevel, Logger};
 use crate::queries;
 use crate::types::{
-    BloatTableInfo, ExplicitTable, FreezeTableInfo, HorizonObservation, LagGateVerdict,
-    LagObservation, OperationSummary, OrderBy, ReplicaLagGate, RunPolicy, StandbyLag, TableInfo,
-    VacuumOptions, XminHorizonBlocker,
+    AutovacuumDisabledTable, BloatTableInfo, ExplicitTable, FreezeTableInfo, HorizonObservation,
+    LagGateVerdict, LagObservation, OperationSummary, OrderBy, ReplicaLagGate, RunPolicy,
+    StandbyLag, TableInfo, VacuumOptions, XminHorizonBlocker,
 };
 use crate::vacuum_output;
 use anyhow::{Context, Result};
@@ -1991,6 +1992,7 @@ pub async fn run_needs_vacuum(
     shutdown_rx: &mut watch::Receiver<bool>,
     vacuum_opts: VacuumOptions,
     lag_gate: Option<&ReplicaLagGate>,
+    autovacuum_disabled: &std::collections::HashSet<(String, String)>,
 ) -> Result<OperationSummary> {
     let mut summary = OperationSummary {
         total: tables.len(),
@@ -2072,6 +2074,25 @@ pub async fn run_needs_vacuum(
 
         if !proceed {
             continue;
+        }
+
+        if autovacuum_disabled.contains(&(t.schema_name.clone(), t.table_name.clone())) {
+            logger.log_with_context(
+                LogLevel::Info,
+                &format!(
+                    "{}\"{}\".\"{}\" has autovacuum disabled",
+                    if policy.dry_run { "[DRY RUN] " } else { "" },
+                    t.schema_name,
+                    t.table_name
+                ),
+                LogContext {
+                    schema: Some(&t.schema_name),
+                    table_name: Some(&t.table_name),
+                    operation: Some(OP_NEEDS_VACUUM),
+                    autovacuum_disabled: Some(true),
+                    ..Default::default()
+                },
+            );
         }
 
         if policy.dry_run {
@@ -3570,6 +3591,109 @@ mod tests {
     }
 }
 
+// ── Autovacuum-disabled inventory ───────────────────────────────────────────
+
+pub async fn find_autovacuum_disabled_tables(
+    client: &Client,
+    schemas: &[String],
+    table_filter: Option<&str>,
+) -> Result<Vec<AutovacuumDisabledTable>> {
+    let rows = client
+        .query(
+            queries::FIND_AUTOVACUUM_DISABLED_TABLES,
+            &[&schemas, &table_filter],
+        )
+        .await
+        .context("Failed to query tables with autovacuum disabled")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| AutovacuumDisabledTable {
+            schema_name: row.get("schemaname"),
+            table_name: row.get("tablename"),
+            size_bytes: row.get("size_bytes"),
+            n_live_tup: row.get("n_live_tup"),
+            n_dead_tup: row.get("n_dead_tup"),
+            xid_age: row.get("xid_age"),
+            last_vacuumed: row.get("last_vacuumed"),
+            scope: row.get("scope"),
+        })
+        .collect())
+}
+
+/// The one-line summary of the inventory.
+pub fn autovacuum_disabled_summary(
+    tables: &[AutovacuumDisabledTable],
+    vacuum_threshold: i64,
+    vacuum_scale_factor: f64,
+) -> String {
+    if tables.is_empty() {
+        return "No tables have autovacuum disabled.".to_string();
+    }
+    let over = tables
+        .iter()
+        .filter(|t| {
+            t.n_dead_tup as f64
+                > vacuum_threshold as f64 + vacuum_scale_factor * t.n_live_tup as f64
+        })
+        .count();
+    let old = tables
+        .iter()
+        .filter(|t| t.xid_age > AUTOVACUUM_DISABLED_XID_AGE)
+        .count();
+    format!(
+        "Autovacuum is disabled on {} table(s) ({over} over the needs-vacuum threshold, \
+         {old} with XID age above {}M)",
+        tables.len(),
+        AUTOVACUUM_DISABLED_XID_AGE / 1_000_000
+    )
+}
+
+/// Log the summary and one warning per table, up to the cap.
+pub fn log_autovacuum_disabled(
+    tables: &[AutovacuumDisabledTable],
+    vacuum_threshold: i64,
+    vacuum_scale_factor: f64,
+    logger: &Arc<Logger>,
+) {
+    logger.log(
+        LogLevel::Info,
+        &autovacuum_disabled_summary(tables, vacuum_threshold, vacuum_scale_factor),
+    );
+    for t in tables.iter().take(AUTOVACUUM_DISABLED_LIST_CAP) {
+        logger.log_with_context(
+            LogLevel::Warning,
+            &format!(
+                "Autovacuum disabled ({}): \"{}\".\"{}\" size_bytes={} live={} dead={} \
+                 xid_age={} last_vacuum={}",
+                t.scope,
+                t.schema_name,
+                t.table_name,
+                t.size_bytes,
+                t.n_live_tup,
+                t.n_dead_tup,
+                t.xid_age,
+                t.last_vacuumed.as_deref().unwrap_or("never"),
+            ),
+            LogContext {
+                schema: Some(&t.schema_name),
+                table_name: Some(&t.table_name),
+                xid_age: Some(t.xid_age),
+                autovacuum_disabled: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+    if tables.len() > AUTOVACUUM_DISABLED_LIST_CAP {
+        logger.log(
+            LogLevel::Warning,
+            &format!(
+                "... and {} more table(s) with autovacuum disabled",
+                tables.len() - AUTOVACUUM_DISABLED_LIST_CAP
+            ),
+        );
+    }
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
@@ -3580,5 +3704,38 @@ mod status_tests {
         for status in [STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED] {
             assert!(status.len() <= 16, "{status} is too long");
         }
+    }
+}
+
+#[cfg(test)]
+mod autovacuum_disabled_tests {
+    use super::*;
+
+    fn table(n_dead_tup: i64, xid_age: i64) -> AutovacuumDisabledTable {
+        AutovacuumDisabledTable {
+            schema_name: "s".into(),
+            table_name: "t".into(),
+            size_bytes: 0,
+            n_live_tup: 1000,
+            n_dead_tup,
+            xid_age,
+            last_vacuumed: None,
+            scope: "table".into(),
+        }
+    }
+
+    #[test]
+    fn summary_counts_threshold_and_xid_age() {
+        // Threshold is 50 + 0.2 * 1000 = 250.
+        let tables = [table(251, 10), table(250, 150_000_001), table(0, 0)];
+        assert_eq!(
+            autovacuum_disabled_summary(&tables, 50, 0.2),
+            "Autovacuum is disabled on 3 table(s) (1 over the needs-vacuum threshold, \
+             1 with XID age above 150M)"
+        );
+        assert_eq!(
+            autovacuum_disabled_summary(&[], 50, 0.2),
+            "No tables have autovacuum disabled."
+        );
     }
 }

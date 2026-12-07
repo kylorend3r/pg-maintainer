@@ -1628,3 +1628,10 @@ mod needs_vacuum_max_threshold {
         assert!(queries::GET_VACUUM_MAX_THRESHOLD.contains("autovacuum_vacuum_max_threshold"));
     }
 }
+
+#[test]
+fn test_autovacuum_disabled_query_casts_reloption_to_boolean() {
+    let sql = pg_maintainer::queries::FIND_AUTOVACUUM_DISABLED_TABLES;
+    assert_eq!(sql.matches("option_value::boolean IS FALSE").count(), 2);
+    assert!(sql.contains("c.reltoastrelid"));
+}

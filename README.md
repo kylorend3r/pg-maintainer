@@ -75,6 +75,21 @@ The dead-tuple figure in the logs is **approximate**. It is the difference betwe
 
 The `maintainer_logbook.maintenance_logbook` columns `dead_tuples_before` and `dead_tuples_removed` keep their names (renaming would break existing queries) but hold these approximate values; the column comments say so.
 
+### Tables with autovacuum disabled
+
+A table with `autovacuum_enabled = false` is maintained only if something else remembers it. When `needs-vacuum`, `prevent-bloat` or `prevent-wraparound` is selected, pg-maintainer lists these tables before the phases run:
+
+```
+[INFO] Autovacuum is disabled on 7 table(s) (2 over the needs-vacuum threshold, 1 with XID age above 150M)
+[WARN] Autovacuum disabled (table): "public"."events" size_bytes=... live=... dead=... xid_age=... last_vacuum=never
+```
+
+- The scope is `table`, `toast` (`toast.autovacuum_enabled`) or `both`. At most 20 tables are listed.
+- `needs-vacuum` candidates among them are labelled in the log and dry-run output (`"autovacuum_disabled": true` in JSON logs).
+- They use the same thresholds as other tables and are not vacuumed unconditionally. For a time-based sweep use `vacuum-overdue` and `analyze-overdue`.
+- Disabling autovacuum on a table also disables autoanalyze. Anti-wraparound autovacuum still runs at `autovacuum_freeze_max_age`.
+- `--skip-autovacuum-disabled-check` turns the report and the labels off.
+
 ### Connection loss
 
 If the connection to the server dies mid-run (the backend is terminated, the server restarts or crashes, the network drops), pg-maintainer stops immediately instead of counting a failure for every remaining table. It logs one error naming the operation, table and position, flushes the log file, and exits with code 3:
@@ -312,6 +327,7 @@ Every option except `--config` has a TOML key of the same name.
 | `--max-replica-lag-wait-seconds` | Per-table wait budget; 0 skips at once | `300` | `max-replica-lag-wait-seconds` |
 | `--skip-xmin-horizon-check` | Disable the vacuum-horizon check | `false` | `skip-xmin-horizon-check` |
 | `--xmin-horizon-warn-age` | XID age at which horizon blockers warn | `1000000` | `xmin-horizon-warn-age` |
+| `--skip-autovacuum-disabled-check` | Disable the autovacuum-disabled report | `false` | `skip-autovacuum-disabled-check` |
 | `--also-tables` | `schema.table` list to `VACUUM (ANALYZE)` | none | `also-tables` |
 | `--sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `disable` | `sslmode` |
 | `--ssl-ca-cert` | CA certificate (PEM) | none | `ssl-ca-cert` |

@@ -2304,3 +2304,14 @@ fn every_long_option_is_documented() {
     }
     assert!(missing.is_empty(), "undocumented options: {missing:#?}");
 }
+
+// ── Autovacuum-disabled report ──────────────────────────────────────────────
+
+#[test]
+fn test_skip_autovacuum_disabled_check_flag_is_accepted() {
+    Command::cargo_bin("pg-maintainer")
+        .unwrap()
+        .args(["--skip-autovacuum-disabled-check", "--help"])
+        .assert()
+        .success();
+}

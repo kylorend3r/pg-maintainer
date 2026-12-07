@@ -646,3 +646,17 @@ pub enum HorizonObservation {
     Unobservable,
     Observed(Vec<XminHorizonBlocker>), // empty = no blockers found
 }
+
+/// A table with autovacuum disabled on itself and/or its TOAST table.
+#[derive(Debug, Clone)]
+pub struct AutovacuumDisabledTable {
+    pub schema_name: String,
+    pub table_name: String,
+    pub size_bytes: i64,
+    pub n_live_tup: i64,
+    pub n_dead_tup: i64,
+    pub xid_age: i64,
+    pub last_vacuumed: Option<String>,
+    /// `table`, `toast` or `both`.
+    pub scope: String,
+}

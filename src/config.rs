@@ -1,4 +1,9 @@
 // Connection defaults
+/// Per-table warnings printed by the autovacuum-disabled inventory.
+pub const AUTOVACUUM_DISABLED_LIST_CAP: usize = 20;
+/// XID age the inventory summary counts disabled tables above.
+pub const AUTOVACUUM_DISABLED_XID_AGE: i64 = 150_000_000;
+
 pub const DEFAULT_POSTGRES_HOST: &str = "localhost";
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
 pub const DEFAULT_POSTGRES_DATABASE: &str = "postgres";
