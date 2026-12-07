@@ -2266,3 +2266,41 @@ xmin-horizon-warn-age = 1000000
         .assert()
         .code(predicate::ne(2));
 }
+
+// ── Documentation drift guard ───────────────────────────────────────────────
+
+#[test]
+fn every_long_option_is_documented() {
+    let output = Command::cargo_bin("pg-maintainer")
+        .unwrap()
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    let readme = include_str!("../README.md");
+    let example = include_str!("../config.example.toml");
+
+    let options: std::collections::BTreeSet<&str> = help
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter_map(|word| word.strip_prefix("--"))
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert!(options.contains("mode"), "could not parse --help output");
+
+    let mut missing = Vec::new();
+    for name in options {
+        // Match the whole name, so `--ssl` is not satisfied by `--sslmode`.
+        if !readme.contains(&format!("| `--{name}` |")) {
+            missing.push(format!("README.md CLI reference: --{name}"));
+        }
+        let has_key = example.lines().any(|line| {
+            line.trim_start_matches(['#', ' '])
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        });
+        if !["help", "version", "config"].contains(&name) && !has_key {
+            missing.push(format!("config.example.toml: {name}"));
+        }
+    }
+    assert!(missing.is_empty(), "undocumented options: {missing:#?}");
+}

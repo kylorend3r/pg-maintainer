@@ -374,7 +374,7 @@ struct Args {
 
     // ── VACUUM options ──────────────────────────────────────────────────────────
     /// Add TRUNCATE to VACUUM commands (default: true, matches PostgreSQL default).
-    /// Pass --no-vacuum-truncate to disable and avoid the ACCESS EXCLUSIVE lock
+    /// Pass --vacuum-truncate false to disable and avoid the ACCESS EXCLUSIVE lock
     /// truncation requires.
     #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     vacuum_truncate: bool,
