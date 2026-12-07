@@ -132,6 +132,12 @@ silence-mode = false     # suppress terminal output; logs still written to file
 # skip-xmin-horizon-check = false            # set true to disable the check
 # xmin-horizon-warn-age = 1000000            # emit WARNING if blockers exceed this XID age
 
+# ── Run deadline ──────────────────────────────────────────────────────────────
+# No new table is started after the deadline; the running statement finishes.
+# max-runtime-minutes = 90          # 1-1440, counted from launch
+# stop-at             = "05:30"     # HH:MM local time, or RFC 3339
+# fail-on-deadline    = false       # true: exit 4 if work was left
+
 # ── Autovacuum-disabled report ────────────────────────────────────────────────
 # skip-autovacuum-disabled-check = false     # set true to disable the report
 

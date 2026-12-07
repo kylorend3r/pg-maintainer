@@ -57,6 +57,11 @@ pub fn mark_requested() {
     record(&STOP_REASON, StopReason::Signal);
 }
 
+/// Record that the run is stopping at its deadline.
+pub fn mark_deadline() {
+    record(&STOP_REASON, StopReason::Deadline);
+}
+
 pub fn is_requested() -> bool {
     stop_reason().is_some()
 }

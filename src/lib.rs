@@ -2,6 +2,7 @@ pub mod config;
 pub mod connection;
 pub mod credentials;
 pub mod db_error;
+pub mod deadline;
 pub mod dsn;
 pub mod logging;
 pub mod operations;

@@ -1,5 +1,6 @@
 use crate::config::{AUTOVACUUM_DISABLED_LIST_CAP, AUTOVACUUM_DISABLED_XID_AGE};
 use crate::db_error::{self, ConnectionLost};
+use crate::deadline;
 use crate::logging::{LogContext, LogLevel, Logger};
 use crate::queries;
 use crate::types::{
@@ -785,6 +786,7 @@ where
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
             _ = shutdown_rx.changed() => return Err(err),
+            _ = deadline::wait(policy.deadline) => return Err(err),
         }
         delay_ms = delay_ms.saturating_mul(2);
     }
@@ -1125,6 +1127,10 @@ pub async fn run_vacuum_never_vacuumed(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if let Some(gate) = lag_gate {
             match wait_for_replica_lag(
                 client,
@@ -1143,6 +1149,10 @@ pub async fn run_vacuum_never_vacuumed(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -1339,6 +1349,10 @@ pub async fn run_analyze_never_analyzed(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if let Some(gate) = lag_gate {
             match wait_for_replica_lag(
                 client,
@@ -1357,6 +1371,10 @@ pub async fn run_analyze_never_analyzed(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -1587,6 +1605,10 @@ pub async fn run_freeze_wraparound(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if let Some(gate) = lag_gate {
             match wait_for_replica_lag(
                 client,
@@ -1605,6 +1627,10 @@ pub async fn run_freeze_wraparound(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -1797,6 +1823,10 @@ pub async fn run_bloat_vacuum(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
 
         if already_handled.contains(&(t.schema_name.clone(), t.table_name.clone())) {
             logger.log(
@@ -1828,6 +1858,10 @@ pub async fn run_bloat_vacuum(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -2028,6 +2062,10 @@ pub async fn run_needs_vacuum(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
 
         if already_vacuumed.contains(&(t.schema_name.clone(), t.table_name.clone())) {
             logger.log(
@@ -2059,6 +2097,10 @@ pub async fn run_needs_vacuum(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -2292,6 +2334,10 @@ pub async fn run_vacuum_overdue(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
 
         if already_vacuumed.contains(&(t.schema_name.clone(), t.table_name.clone())) {
             logger.log(
@@ -2323,6 +2369,10 @@ pub async fn run_vacuum_overdue(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -2508,6 +2558,10 @@ pub async fn run_analyze_overdue(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
 
         if already_analyzed.contains(&(t.schema_name.clone(), t.table_name.clone())) {
             logger.log(
@@ -2539,6 +2593,10 @@ pub async fn run_analyze_overdue(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -2863,6 +2921,10 @@ pub async fn wait_for_replica_lag(
                     "Shutdown signal received while waiting for replication lag.",
                 );
                 return Ok(LagGateVerdict::ShutdownRequested);
+            }
+            _ = deadline::wait(policy.deadline) => {
+                gate.add_waited(started.elapsed());
+                return Ok(LagGateVerdict::DeadlineReached);
             }
         }
 
@@ -3308,6 +3370,10 @@ pub async fn run_also_tables(
             );
             break;
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
 
         if already_handled.contains(&(t.schema_name.clone(), t.table_name.clone())) {
             logger.log(
@@ -3339,6 +3405,10 @@ pub async fn run_also_tables(
                     continue;
                 }
                 LagGateVerdict::ShutdownRequested => break,
+                LagGateVerdict::DeadlineReached => {
+                    deadline::reach(logger, tables.len() - i);
+                    break;
+                }
             }
         }
 
@@ -3505,6 +3575,7 @@ mod tests {
             lock_timeout_ms,
             lock_timeout_retries,
             lock_timeout_retry_delay_ms: 50,
+            deadline: None,
         }
     }
 

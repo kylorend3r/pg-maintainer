@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use pg_maintainer::config::{
     DEFAULT_BLOAT_THRESHOLD_PCT, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_MAINTENANCE_WORK_MEM_GB,
     DEFAULT_REPLICA_LAG_WAIT_SECONDS, DEFAULT_WRAPAROUND_MIN_AGE, LOGBOOK_SCHEMA_NAME,
 };
 use pg_maintainer::connection::{self, ConnectionConfig};
+use pg_maintainer::deadline;
 use pg_maintainer::logging::{LogLevel, Logger};
 use pg_maintainer::operations;
 use pg_maintainer::types::{LogFormat, LogRotation, Mode, OrderBy, ShutdownMode, SslMode};
@@ -276,6 +277,31 @@ struct Args {
     )]
     shutdown_grace_seconds: u64,
 
+    // ── Run deadline ─────────────────────────────────────────────────────────
+    /// Stop starting new tables this many minutes after launch (1-1440).
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Start no new table after N minutes, 1-1440 (default: no limit)"
+    )]
+    max_runtime_minutes: Option<u64>,
+
+    /// Stop starting new tables at HH:MM (next occurrence, host local time) or
+    /// at an RFC 3339 timestamp.
+    #[arg(
+        long,
+        value_name = "TIME",
+        help = "Start no new table after TIME: HH:MM (local) or RFC 3339"
+    )]
+    stop_at: Option<String>,
+
+    /// Exit with code 4 if the deadline left work undone (default: exit 0).
+    #[arg(
+        long,
+        help = "Exit 4 if the deadline left work undone (default: exit 0)"
+    )]
+    fail_on_deadline: bool,
+
     // ── Replication lag ──────────────────────────────────────────────────────
     /// Hold maintenance on each table while any standby's replay lag exceeds this
     /// many seconds. Omit to disable lag gating entirely.
@@ -458,6 +484,9 @@ struct Config {
     lock_timeout_retry_delay_ms: Option<u64>,
     shutdown_mode: Option<String>,
     shutdown_grace_seconds: Option<u64>,
+    max_runtime_minutes: Option<u64>,
+    stop_at: Option<String>,
+    fail_on_deadline: Option<bool>,
     max_replica_lag_seconds: Option<f64>,
     max_replica_lag_wait_seconds: Option<u64>,
     skip_xmin_horizon_check: Option<bool>,
@@ -634,6 +663,16 @@ fn merge_config(file: Config, mut args: Args) -> Args {
         args.shutdown_grace_seconds = v;
     }
 
+    if args.max_runtime_minutes.is_none() {
+        args.max_runtime_minutes = file.max_runtime_minutes;
+    }
+    if args.stop_at.is_none() {
+        args.stop_at = file.stop_at;
+    }
+    if !args.fail_on_deadline {
+        args.fail_on_deadline = file.fail_on_deadline.unwrap_or(false);
+    }
+
     if args.max_replica_lag_seconds.is_none() {
         args.max_replica_lag_seconds = file.max_replica_lag_seconds;
     }
@@ -800,13 +839,34 @@ fn apply_dsn(mut args: Args) -> Result<(Args, DsnOutcome)> {
     Ok((args, outcome))
 }
 
-/// Why a phase is not running: it was not selected, or a shutdown was requested.
-fn skip_reason(enabled: bool) -> &'static str {
-    if enabled {
-        "shutdown requested"
-    } else {
-        "not in --mode"
+/// Why a phase is not running.
+fn skip_reason(enabled: bool, signalled: bool) -> &'static str {
+    match (enabled, signalled) {
+        (false, _) => "not in --mode",
+        (true, true) => "shutdown requested",
+        (true, false) => "deadline reached",
     }
+}
+
+/// Whether a selected phase may start. A phase held back by the deadline is
+/// recorded; its discovery never runs, so no table count is known for it.
+fn may_start<'a>(
+    selected: bool,
+    name: &'a str,
+    signalled: bool,
+    deadline_instant: Option<std::time::Instant>,
+    logger: &Logger,
+    not_started: &mut Vec<&'a str>,
+) -> bool {
+    if !selected || signalled {
+        return false;
+    }
+    if deadline::passed(deadline_instant) {
+        deadline::reach(logger, 0);
+        not_started.push(name);
+        return false;
+    }
+    true
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
@@ -833,6 +893,9 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<u8> {
+    // The runtime budget counts from here, so connect and pre-flight are included.
+    let launched = std::time::Instant::now();
+    let launched_at = jiff::Zoned::now();
     let mut args = Args::parse();
 
     if args.password.is_some() {
@@ -861,6 +924,22 @@ async fn run() -> Result<u8> {
              Use the PG_PASSWORD environment variable instead."
         );
     }
+
+    let run_deadline = deadline::resolve(
+        args.max_runtime_minutes,
+        args.stop_at.as_deref(),
+        &launched_at,
+    )
+    .unwrap_or_else(|message| {
+        // Usage error: exit 2, like clap's own.
+        Args::command()
+            .error(clap::error::ErrorKind::ValueValidation, message)
+            .exit()
+    });
+    let deadline_instant = run_deadline.as_ref().map(|d| {
+        let budget = d.at.timestamp().duration_since(launched_at.timestamp());
+        launched + budget.unsigned_abs()
+    });
 
     // Validate: need either --schema or --discover-all-schemas
     if args.schema.is_none() && !args.discover_all_schemas {
@@ -1535,6 +1614,18 @@ async fn run() -> Result<u8> {
         .await
         .context("Failed to resolve --also-tables entries")?;
 
+    if let Some(ref d) = run_deadline {
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "Deadline: {} (set by {}); no new table is started after it.",
+                d.at.strftime("%Y-%m-%d %H:%M:%S %:z"),
+                d.flag
+            ),
+        );
+    }
+    let mut phases_not_started: Vec<&str> = Vec::new();
+
     let start = std::time::Instant::now();
 
     let run_policy = pg_maintainer::types::RunPolicy {
@@ -1545,6 +1636,7 @@ async fn run() -> Result<u8> {
         lock_timeout_ms: args.lock_timeout_ms,
         lock_timeout_retries: args.lock_timeout_retries,
         lock_timeout_retry_delay_ms: args.lock_timeout_retry_delay_ms,
+        deadline: deadline_instant,
     };
 
     let vacuum_opts = pg_maintainer::types::VacuumOptions {
@@ -1560,7 +1652,14 @@ async fn run() -> Result<u8> {
     let mut already_analyzed: HashSet<(String, String)> = HashSet::new();
 
     // ── Phase 1: VACUUM never-vacuumed tables ─────────────────────────────────
-    let vacuum_summary = if enabled_modes.contains(&Mode::NeverVacuumed) && !*shutdown_rx.borrow() {
+    let vacuum_summary = if may_start(
+        enabled_modes.contains(&Mode::NeverVacuumed),
+        "never-vacuumed",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
         logger.log(LogLevel::Info, "═══ VACUUM (never vacuumed) ═══");
         logger.log(
             LogLevel::Info,
@@ -1597,15 +1696,24 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (never vacuumed) ({})",
-                skip_reason(enabled_modes.contains(&Mode::NeverVacuumed))
+                skip_reason(
+                    enabled_modes.contains(&Mode::NeverVacuumed),
+                    *shutdown_rx.borrow()
+                )
             ),
         );
         Default::default()
     };
 
     // ── Phase 2: ANALYZE never-analyzed tables ────────────────────────────────
-    let analyze_summary = if enabled_modes.contains(&Mode::NeverAnalyzed) && !*shutdown_rx.borrow()
-    {
+    let analyze_summary = if may_start(
+        enabled_modes.contains(&Mode::NeverAnalyzed),
+        "never-analyzed",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
         logger.log(LogLevel::Info, "═══ ANALYZE (never analyzed) ═══");
         logger.log(
             LogLevel::Info,
@@ -1641,59 +1749,78 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping ANALYZE (never analyzed) ({})",
-                skip_reason(enabled_modes.contains(&Mode::NeverAnalyzed))
+                skip_reason(
+                    enabled_modes.contains(&Mode::NeverAnalyzed),
+                    *shutdown_rx.borrow()
+                )
             ),
         );
         Default::default()
     };
 
     // ── Phase 3: VACUUM FREEZE wraparound candidates ──────────────────────────
-    let freeze_summary =
-        if enabled_modes.contains(&Mode::PreventWraparound) && !*shutdown_rx.borrow() {
-            logger.log(
-                LogLevel::Info,
-                "═══ VACUUM FREEZE (wraparound candidates) ═══",
-            );
-            let candidates = operations::find_wraparound_candidates(
-                &client,
-                &schemas,
-                effective_wraparound_min_age,
-                table_filter,
-                min_bytes,
-                max_bytes,
-                limit_n,
-                args.order_by,
-            )
-            .await
-            .context("Failed to query wraparound candidates")?;
-            for t in &candidates {
-                already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
-                already_vacuumed.insert((t.schema_name.clone(), t.table_name.clone()));
-            }
-            operations::run_freeze_wraparound(
-                &client,
-                &candidates,
-                run_policy,
-                &logger,
-                &mut shutdown_rx,
-                vacuum_opts,
-                lag_gate.as_deref(),
-            )
-            .await
-            .context("VACUUM FREEZE phase failed")?
-        } else {
-            logger.log(
-                LogLevel::Info,
-                &format!(
-                    "Skipping VACUUM FREEZE (wraparound candidates) ({})",
-                    skip_reason(enabled_modes.contains(&Mode::PreventWraparound))
-                ),
-            );
-            Default::default()
-        };
+    let freeze_summary = if may_start(
+        enabled_modes.contains(&Mode::PreventWraparound),
+        "prevent-wraparound",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
+        logger.log(
+            LogLevel::Info,
+            "═══ VACUUM FREEZE (wraparound candidates) ═══",
+        );
+        let candidates = operations::find_wraparound_candidates(
+            &client,
+            &schemas,
+            effective_wraparound_min_age,
+            table_filter,
+            min_bytes,
+            max_bytes,
+            limit_n,
+            args.order_by,
+        )
+        .await
+        .context("Failed to query wraparound candidates")?;
+        for t in &candidates {
+            already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
+            already_vacuumed.insert((t.schema_name.clone(), t.table_name.clone()));
+        }
+        operations::run_freeze_wraparound(
+            &client,
+            &candidates,
+            run_policy,
+            &logger,
+            &mut shutdown_rx,
+            vacuum_opts,
+            lag_gate.as_deref(),
+        )
+        .await
+        .context("VACUUM FREEZE phase failed")?
+    } else {
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "Skipping VACUUM FREEZE (wraparound candidates) ({})",
+                skip_reason(
+                    enabled_modes.contains(&Mode::PreventWraparound),
+                    *shutdown_rx.borrow()
+                )
+            ),
+        );
+        Default::default()
+    };
 
     // ── Phase 4: VACUUM bloat candidates ─────────────────────────────────────
-    let bloat_summary = if enabled_modes.contains(&Mode::PreventBloat) && !*shutdown_rx.borrow() {
+    let bloat_summary = if may_start(
+        enabled_modes.contains(&Mode::PreventBloat),
+        "prevent-bloat",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
         logger.log(LogLevel::Info, "═══ VACUUM (bloat) ═══");
         logger.log(
             LogLevel::Info,
@@ -1737,16 +1864,24 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (bloat) ({})",
-                skip_reason(enabled_modes.contains(&Mode::PreventBloat))
+                skip_reason(
+                    enabled_modes.contains(&Mode::PreventBloat),
+                    *shutdown_rx.borrow()
+                )
             ),
         );
         Default::default()
     };
 
     // ── Phase 5: VACUUM needs-vacuum candidates ──────────────────────────────
-    let needs_vacuum_summary = if enabled_modes.contains(&Mode::NeedsVacuum)
-        && !*shutdown_rx.borrow()
-    {
+    let needs_vacuum_summary = if may_start(
+        enabled_modes.contains(&Mode::NeedsVacuum),
+        "needs-vacuum",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
         logger.log(LogLevel::Info, "═══ VACUUM (needs vacuum) ═══");
 
         let (server_vacuum_threshold, server_vacuum_scale_factor) =
@@ -1919,115 +2054,143 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (needs vacuum) ({})",
-                skip_reason(enabled_modes.contains(&Mode::NeedsVacuum))
+                skip_reason(
+                    enabled_modes.contains(&Mode::NeedsVacuum),
+                    *shutdown_rx.borrow()
+                )
             ),
         );
         Default::default()
     };
 
     // ── Phase 6: VACUUM overdue candidates ────────────────────────────────────
-    let vacuum_overdue_summary =
-        if enabled_modes.contains(&Mode::VacuumOverdue) && !*shutdown_rx.borrow() {
-            let older_than_days = args.vacuum_older_than_days.unwrap() as i32;
-            logger.log(
-                LogLevel::Info,
-                &format!("═══ VACUUM (not vacuumed in {older_than_days} days) ═══"),
-            );
-            logger.log(
-                LogLevel::Info,
-                &format!("Searching for tables not vacuumed in {older_than_days} days..."),
-            );
-            let candidates = operations::find_vacuum_overdue_candidates(
-                &client,
-                &schemas,
-                table_filter,
-                older_than_days,
-                min_bytes,
-                max_bytes,
-                limit_n,
-            )
-            .await
-            .context("Failed to query vacuum-overdue candidates")?;
-            let summary = operations::run_vacuum_overdue(
-                &client,
-                &candidates,
-                run_policy,
-                &already_vacuumed,
-                &logger,
-                &mut shutdown_rx,
-                vacuum_opts,
-                lag_gate.as_deref(),
-            )
-            .await
-            .context("VACUUM OVERDUE phase failed")?;
-            for t in &candidates {
-                already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
-            }
-            summary
-        } else {
-            logger.log(
-                LogLevel::Info,
-                &format!(
-                    "Skipping VACUUM (overdue) ({})",
-                    skip_reason(enabled_modes.contains(&Mode::VacuumOverdue))
-                ),
-            );
-            Default::default()
-        };
+    let vacuum_overdue_summary = if may_start(
+        enabled_modes.contains(&Mode::VacuumOverdue),
+        "vacuum-overdue",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
+        let older_than_days = args.vacuum_older_than_days.unwrap() as i32;
+        logger.log(
+            LogLevel::Info,
+            &format!("═══ VACUUM (not vacuumed in {older_than_days} days) ═══"),
+        );
+        logger.log(
+            LogLevel::Info,
+            &format!("Searching for tables not vacuumed in {older_than_days} days..."),
+        );
+        let candidates = operations::find_vacuum_overdue_candidates(
+            &client,
+            &schemas,
+            table_filter,
+            older_than_days,
+            min_bytes,
+            max_bytes,
+            limit_n,
+        )
+        .await
+        .context("Failed to query vacuum-overdue candidates")?;
+        let summary = operations::run_vacuum_overdue(
+            &client,
+            &candidates,
+            run_policy,
+            &already_vacuumed,
+            &logger,
+            &mut shutdown_rx,
+            vacuum_opts,
+            lag_gate.as_deref(),
+        )
+        .await
+        .context("VACUUM OVERDUE phase failed")?;
+        for t in &candidates {
+            already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
+        }
+        summary
+    } else {
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "Skipping VACUUM (overdue) ({})",
+                skip_reason(
+                    enabled_modes.contains(&Mode::VacuumOverdue),
+                    *shutdown_rx.borrow()
+                )
+            ),
+        );
+        Default::default()
+    };
 
     // ── Phase 7: ANALYZE overdue candidates ───────────────────────────────────
-    let analyze_overdue_summary =
-        if enabled_modes.contains(&Mode::AnalyzeOverdue) && !*shutdown_rx.borrow() {
-            let older_than_days = args.analyze_older_than_days.unwrap() as i32;
-            logger.log(
-                LogLevel::Info,
-                &format!("═══ ANALYZE (not analyzed in {older_than_days} days) ═══"),
-            );
-            logger.log(
-                LogLevel::Info,
-                &format!("Searching for tables not analyzed in {older_than_days} days..."),
-            );
-            let candidates = operations::find_analyze_overdue_candidates(
-                &client,
-                &schemas,
-                table_filter,
-                older_than_days,
-                min_bytes,
-                max_bytes,
-                limit_n,
-            )
-            .await
-            .context("Failed to query analyze-overdue candidates")?;
-            let summary = operations::run_analyze_overdue(
-                &client,
-                &candidates,
-                run_policy,
-                &already_analyzed,
-                &logger,
-                &mut shutdown_rx,
-                lag_gate.as_deref(),
-            )
-            .await
-            .context("ANALYZE OVERDUE phase failed")?;
-            for t in &candidates {
-                already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
-            }
-            summary
-        } else {
-            logger.log(
-                LogLevel::Info,
-                &format!(
-                    "Skipping ANALYZE (overdue) ({})",
-                    skip_reason(enabled_modes.contains(&Mode::AnalyzeOverdue))
-                ),
-            );
-            Default::default()
-        };
+    let analyze_overdue_summary = if may_start(
+        enabled_modes.contains(&Mode::AnalyzeOverdue),
+        "analyze-overdue",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
+        let older_than_days = args.analyze_older_than_days.unwrap() as i32;
+        logger.log(
+            LogLevel::Info,
+            &format!("═══ ANALYZE (not analyzed in {older_than_days} days) ═══"),
+        );
+        logger.log(
+            LogLevel::Info,
+            &format!("Searching for tables not analyzed in {older_than_days} days..."),
+        );
+        let candidates = operations::find_analyze_overdue_candidates(
+            &client,
+            &schemas,
+            table_filter,
+            older_than_days,
+            min_bytes,
+            max_bytes,
+            limit_n,
+        )
+        .await
+        .context("Failed to query analyze-overdue candidates")?;
+        let summary = operations::run_analyze_overdue(
+            &client,
+            &candidates,
+            run_policy,
+            &already_analyzed,
+            &logger,
+            &mut shutdown_rx,
+            lag_gate.as_deref(),
+        )
+        .await
+        .context("ANALYZE OVERDUE phase failed")?;
+        for t in &candidates {
+            already_handled.insert((t.schema_name.clone(), t.table_name.clone()));
+        }
+        summary
+    } else {
+        logger.log(
+            LogLevel::Info,
+            &format!(
+                "Skipping ANALYZE (overdue) ({})",
+                skip_reason(
+                    enabled_modes.contains(&Mode::AnalyzeOverdue),
+                    *shutdown_rx.borrow()
+                )
+            ),
+        );
+        Default::default()
+    };
 
     // ── Phase 8: VACUUM (ANALYZE) explicitly listed tables ───────────────────
     // Runs after whichever modes were selected, in addition to them — it is not a
     // --mode value.
-    let also_tables_summary = if !also_tables.is_empty() && !*shutdown_rx.borrow() {
+    let also_tables_summary = if may_start(
+        !also_tables.is_empty(),
+        "also-tables",
+        *shutdown_rx.borrow(),
+        deadline_instant,
+        &logger,
+        &mut phases_not_started,
+    ) {
         logger.log(LogLevel::Info, "═══ VACUUM (ANALYZE) (--also-tables) ═══");
         operations::run_also_tables(
             &client,
@@ -2190,6 +2353,21 @@ async fn run() -> Result<u8> {
         );
     }
 
+    if deadline::reached() {
+        let phases = if phases_not_started.is_empty() {
+            "none".to_string()
+        } else {
+            phases_not_started.join(", ")
+        };
+        logger.log_always(
+            LogLevel::Warning,
+            &format!(
+                "  Deadline reached — {} table(s) left in discovered lists; phases not started: {phases}",
+                deadline::tables_left()
+            ),
+        );
+    }
+
     // Exit with code 130 if shutdown was requested (SIGTERM/SIGINT)
     if *shutdown_rx.borrow() {
         logger.log_always(
@@ -2203,6 +2381,10 @@ async fn run() -> Result<u8> {
         return Err(anyhow::anyhow!(
             "pg-maintainer completed with {total_fail} error(s)"
         ));
+    }
+
+    if args.fail_on_deadline && deadline::reached() {
+        return Ok(4);
     }
 
     Ok(0)

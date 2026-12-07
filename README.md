@@ -110,7 +110,23 @@ Not done: pg-maintainer does not reconnect or resume. Re-run it; candidates are 
 | 1 | One or more tables failed, or any other fatal error |
 | 2 | Command-line usage error (clap) |
 | 3 | Database connection lost; run aborted |
+| 4 | Stopped at the deadline with work left (only with `--fail-on-deadline`) |
 | 130 | Stopped by SIGINT/SIGTERM |
+
+### Maintenance windows
+
+```bash
+pg-maintainer -d mydb -s public --mode needs-vacuum --max-runtime-minutes 90
+pg-maintainer -d mydb -s public --mode needs-vacuum --stop-at 05:30
+```
+
+- Once the deadline passes, no new table is started. Lock-timeout retries and replica-lag waits end at the deadline.
+- `--max-runtime-minutes` counts from launch. `--stop-at HH:MM` is the next occurrence in the host's local time. With both, the earlier one wins.
+- The exit code is 0 unless `--fail-on-deadline` is set. Failed tables still exit 1.
+- The summary reports tables left in discovered lists and phases that never started.
+- **The running statement is not interrupted**, so a VACUUM on a very large table can overrun the window. `--max-table-size-gb` can exclude such tables.
+- Phases run in a fixed order, so an early phase can use the whole window. Run `prevent-wraparound` as its own invocation without a deadline.
+- In Kubernetes, `activeDeadlineSeconds` must leave room for the running statement to finish.
 
 ### Signals and shutdown
 
@@ -323,6 +339,9 @@ Every option except `--config` has a TOML key of the same name.
 | `--lock-timeout-retry-delay-ms` | First retry delay; doubles each time | `50` | `lock-timeout-retry-delay-ms` |
 | `--shutdown-mode` | `finish`, `cancel` or `terminate` on a signal | `cancel` | `shutdown-mode` |
 | `--shutdown-grace-seconds` | Wait between cancel and terminate, 1-300 | `10` | `shutdown-grace-seconds` |
+| `--max-runtime-minutes` | Start no new table after this many minutes, 1-1440 | no limit | `max-runtime-minutes` |
+| `--stop-at` | Start no new table after `HH:MM` or an RFC 3339 time | no limit | `stop-at` |
+| `--fail-on-deadline` | Exit 4 if the deadline left work undone | `false` | `fail-on-deadline` |
 | `--max-replica-lag-seconds` | Replay lag above which tables are held | no gating | `max-replica-lag-seconds` |
 | `--max-replica-lag-wait-seconds` | Per-table wait budget; 0 skips at once | `300` | `max-replica-lag-wait-seconds` |
 | `--skip-xmin-horizon-check` | Disable the vacuum-horizon check | `false` | `skip-xmin-horizon-check` |
