@@ -90,6 +90,31 @@ A table with `autovacuum_enabled = false` is maintained only if something else r
 - Disabling autovacuum on a table also disables autoanalyze. Anti-wraparound autovacuum still runs at `autovacuum_freeze_max_age`.
 - `--skip-autovacuum-disabled-check` turns the report and the labels off.
 
+### Per-table policy
+
+Rows in `maintainer_logbook.table_policy` can skip or prioritise individual tables. The table is created when `--policy-mode` is `read` or `enforce`. Start with `read`, which only logs what would happen.
+
+```sql
+-- Leave a table alone during a backfill
+INSERT INTO maintainer_logbook.table_policy (schema_name, table_name, skip, skip_until, reason)
+VALUES ('billing', 'ledger_entries', true, now() + interval '3 days', 'backfill');
+
+-- Handle outbox tables first
+INSERT INTO maintainer_logbook.table_policy (schema_name, table_name, is_pattern, priority, reason)
+VALUES ('public', 'outbox%', true, 10, 'hot queue tables');
+```
+
+- The most specific row wins: exact name, then a `LIKE` pattern, then `%`. Among equals, the newest.
+- `skip_modes` (for example `'{needs-vacuum}'`) limits a skip to those modes. NULL means all.
+- Rows past `skip_until` are ignored. A skip also lapses `--policy-max-skip-days` after `created_at`.
+- Higher `priority` runs first within a phase. `--limit` is applied before policy.
+- A skip is ignored for `prevent-wraparound` once the table's XID age reaches 90% of `autovacuum_freeze_max_age`.
+- Tables in `--also-tables` run anyway, with a warning.
+- Enforced skips are logged with status `policy_skip`; the logbook views do not count them.
+- If the table cannot be read, a warning is logged and global settings apply.
+- The tuning columns (`bloat_threshold_pct`, cost, parallel, lock timeout) are **not applied yet**.
+- Anyone with write access to the table can influence maintenance, so grant it deliberately.
+
 ### Reading the logbook
 
 Two views in `maintainer_logbook` summarise the history. They are created when pg-maintainer prepares the logbook.
@@ -378,6 +403,8 @@ Every option except `--config` has a TOML key of the same name.
 | `--skip-xmin-horizon-check` | Disable the vacuum-horizon check | `false` | `skip-xmin-horizon-check` |
 | `--xmin-horizon-warn-age` | XID age at which horizon blockers warn | `1000000` | `xmin-horizon-warn-age` |
 | `--skip-autovacuum-disabled-check` | Disable the autovacuum-disabled report | `false` | `skip-autovacuum-disabled-check` |
+| `--policy-mode` | Per-table policy: `off`, `read`, `enforce` | `off` | `policy-mode` |
+| `--policy-max-skip-days` | Longest a policy row can skip a table | `14` | `policy-max-skip-days` |
 | `--also-tables` | `schema.table` list to `VACUUM (ANALYZE)` | none | `also-tables` |
 | `--sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `disable` | `sslmode` |
 | `--ssl-ca-cert` | CA certificate (PEM) | none | `ssl-ca-cert` |

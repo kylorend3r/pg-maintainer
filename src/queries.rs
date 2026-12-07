@@ -935,3 +935,20 @@ pub const FIND_AUTOVACUUM_DISABLED_TABLES: &str = r#"
     WHERE on_table OR on_toast
     ORDER BY xid_age DESC, schemaname, tablename;
 "#;
+
+/// Whether the policy table can be read: NULL if it does not exist.
+pub const GET_CAN_READ_TABLE_POLICY: &str = r#"
+    SELECT has_table_privilege(to_regclass('maintainer_logbook.table_policy'), 'SELECT') AS can_read
+"#;
+
+/// Unexpired policy rows. A skip lapses `$1` days (int) after the row was created.
+pub const FIND_TABLE_POLICIES: &str = r#"
+    SELECT id, schema_name, table_name, is_pattern,
+           skip AND now() < created_at + make_interval(days => $1::int) AS skip,
+           CASE WHEN skip THEN
+               to_char(LEAST(skip_until, created_at + make_interval(days => $1::int)), 'YYYY-MM-DD')
+           END AS skip_ends,
+           skip_modes, priority, owner_team, reason
+    FROM maintainer_logbook.table_policy
+    WHERE skip_until IS NULL OR skip_until > now()
+"#;

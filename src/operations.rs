@@ -2,6 +2,7 @@ use crate::config::{AUTOVACUUM_DISABLED_LIST_CAP, AUTOVACUUM_DISABLED_XID_AGE};
 use crate::db_error::{self, ConnectionLost};
 use crate::deadline;
 use crate::logging::{LogContext, LogLevel, Logger};
+use crate::policy::{self, PolicyMode, PolicyRow, WRAPAROUND_CEILING_PCT};
 use crate::queries;
 use crate::types::{
     AutovacuumDisabledTable, BloatTableInfo, ExplicitTable, FreezeTableInfo, HorizonObservation,
@@ -1078,6 +1079,7 @@ async fn handle_active_vacuums(
 const STATUS_SUCCESS: &str = "success";
 const STATUS_ERROR: &str = "error";
 const STATUS_CANCELLED: &str = "cancelled";
+const STATUS_POLICY_SKIP: &str = "policy_skip";
 
 const OP_VACUUM: &str = "VACUUM";
 const OP_ANALYZE: &str = "ANALYZE";
@@ -3697,6 +3699,226 @@ mod tests {
     }
 }
 
+// ── Per-table policy ────────────────────────────────────────────────────────
+
+/// Policy rows for this run and what to do with them.
+#[derive(Default)]
+pub struct TablePolicies {
+    pub mode: PolicyMode,
+    pub rows: Vec<PolicyRow>,
+    /// XID age from which `skip` no longer holds back a freeze. 0 if unknown,
+    /// so that no freeze is ever skipped on a guess.
+    pub wraparound_ceiling: i64,
+}
+
+/// A discovered candidate that policy can act on.
+pub trait PolicyTarget {
+    fn name(&self) -> (&str, &str);
+    /// XID age, for wraparound candidates only.
+    fn wraparound_age(&self) -> Option<i64> {
+        None
+    }
+}
+
+macro_rules! policy_target {
+    ($($t:ty),*) => {$(
+        impl PolicyTarget for $t {
+            fn name(&self) -> (&str, &str) {
+                (&self.schema_name, &self.table_name)
+            }
+        }
+    )*};
+}
+policy_target!(
+    TableInfo,
+    BloatTableInfo,
+    crate::types::NeedsVacuumTableInfo,
+    crate::types::OverdueVacuumTableInfo,
+    crate::types::OverdueAnalyzeTableInfo
+);
+
+impl PolicyTarget for FreezeTableInfo {
+    fn name(&self) -> (&str, &str) {
+        (&self.schema_name, &self.table_name)
+    }
+    fn wraparound_age(&self) -> Option<i64> {
+        Some(self.xid_age)
+    }
+}
+
+/// Read the policy table. If it cannot be read, say so and carry on with the
+/// global settings.
+pub async fn load_table_policies(
+    client: &Client,
+    mode: PolicyMode,
+    max_skip_days: i32,
+    logger: &Logger,
+) -> TablePolicies {
+    let mut policies = TablePolicies {
+        mode,
+        ..Default::default()
+    };
+    if mode == PolicyMode::Off {
+        return policies;
+    }
+    match query_policy_rows(client, max_skip_days).await {
+        Ok(Some(rows)) => {
+            logger.log(
+                LogLevel::Info,
+                &format!(
+                    "Table policy ({mode:?} mode): {} active row(s).",
+                    rows.len()
+                ),
+            );
+            policies.rows = rows;
+        }
+        Ok(None) => logger.log(
+            LogLevel::Warning,
+            "Cannot observe table policy: maintainer_logbook.table_policy is missing or not \
+             readable. Using global settings.",
+        ),
+        Err(e) => logger.log(
+            LogLevel::Warning,
+            &format!("Cannot observe table policy, using global settings: {e:#}"),
+        ),
+    }
+    policies.wraparound_ceiling = get_freeze_max_age(client)
+        .await
+        .map(|age| age / 100 * WRAPAROUND_CEILING_PCT)
+        .unwrap_or(0);
+    policies
+}
+
+async fn query_policy_rows(client: &Client, max_skip_days: i32) -> Result<Option<Vec<PolicyRow>>> {
+    let can_read: Option<bool> = client
+        .query_one(queries::GET_CAN_READ_TABLE_POLICY, &[])
+        .await?
+        .get("can_read");
+    if can_read != Some(true) {
+        return Ok(None);
+    }
+    let rows = client
+        .query(queries::FIND_TABLE_POLICIES, &[&max_skip_days])
+        .await?;
+    Ok(Some(
+        rows.into_iter()
+            .map(|row| PolicyRow {
+                id: row.get("id"),
+                schema_name: row.get("schema_name"),
+                table_name: row.get("table_name"),
+                is_pattern: row.get("is_pattern"),
+                skip: row.get("skip"),
+                skip_ends: row.get("skip_ends"),
+                skip_modes: row.get("skip_modes"),
+                priority: row.get("priority"),
+                owner_team: row.get("owner_team"),
+                reason: row.get("reason"),
+            })
+            .collect(),
+    ))
+}
+
+/// Drop skipped candidates and order the rest by priority (higher first),
+/// keeping the discovery order among equals.
+pub async fn apply_table_policy<T: PolicyTarget>(
+    client: &Client,
+    policies: &TablePolicies,
+    candidates: Vec<T>,
+    mode: &str,
+    operation: &str,
+    policy: RunPolicy,
+    logger: &Logger,
+) -> Vec<T> {
+    if policies.rows.is_empty() {
+        return candidates;
+    }
+    let enforce = policies.mode == PolicyMode::Enforce;
+    let prefix = if enforce { "" } else { "[policy read] would: " };
+    let mut kept = Vec::with_capacity(candidates.len());
+
+    for candidate in candidates {
+        let (schema, table) = candidate.name();
+        let row = policy::resolve(&policies.rows, schema, table);
+        let priority = row.and_then(|r| r.priority).unwrap_or(0);
+
+        if let Some(row) = row.filter(|r| r.skips(mode)) {
+            if let Some(age) = candidate
+                .wraparound_age()
+                .filter(|age| *age >= policies.wraparound_ceiling)
+            {
+                logger.log(
+                    LogLevel::Warning,
+                    &format!(
+                        "\"{schema}\".\"{table}\": skip ignored, XID age {age} has reached the \
+                         wraparound ceiling {} ({})",
+                        policies.wraparound_ceiling,
+                        row.source()
+                    ),
+                );
+            } else {
+                logger.log(
+                    LogLevel::Info,
+                    &format!("{prefix}skip \"{schema}\".\"{table}\" ({})", row.source()),
+                );
+                if enforce {
+                    log_maintenance_operation(
+                        client,
+                        policy,
+                        LogEntry {
+                            schema,
+                            table,
+                            operation,
+                            mode,
+                            status: STATUS_POLICY_SKIP,
+                            dead_tuples_before: None,
+                            dead_tuples_reduced_approx: None,
+                            duration_ms: 0,
+                            error_message: Some(&row.source()),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        } else if let Some(row) = row.filter(|_| priority != 0) {
+            logger.log(
+                LogLevel::Info,
+                &format!(
+                    "{prefix}priority {priority} for \"{schema}\".\"{table}\" ({})",
+                    row.source()
+                ),
+            );
+        }
+        kept.push((if enforce { priority } else { 0 }, candidate));
+    }
+
+    kept.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+    kept.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// `--also-tables` runs regardless of policy; say so when policy said skip.
+pub fn warn_policy_on_explicit_tables(
+    policies: &TablePolicies,
+    tables: &[ExplicitTable],
+    logger: &Logger,
+) {
+    for t in tables {
+        if let Some(row) = policy::resolve(&policies.rows, &t.schema_name, &t.table_name)
+            .filter(|r| r.skips("also-tables"))
+        {
+            logger.log(
+                LogLevel::Warning,
+                &format!(
+                    "\"{}\".\"{}\" is listed in --also-tables and runs although policy says skip ({})",
+                    t.schema_name,
+                    t.table_name,
+                    row.source()
+                ),
+            );
+        }
+    }
+}
+
 // ── Autovacuum-disabled inventory ───────────────────────────────────────────
 
 pub async fn find_autovacuum_disabled_tables(
@@ -3807,7 +4029,12 @@ mod status_tests {
     /// `maintenance_logbook.status` is VARCHAR(16); a longer value fails the INSERT.
     #[test]
     fn logbook_statuses_fit_the_column() {
-        for status in [STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED] {
+        for status in [
+            STATUS_SUCCESS,
+            STATUS_ERROR,
+            STATUS_CANCELLED,
+            STATUS_POLICY_SKIP,
+        ] {
             assert!(status.len() <= 16, "{status} is too long");
         }
     }

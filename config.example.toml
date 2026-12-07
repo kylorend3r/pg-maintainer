@@ -139,6 +139,11 @@ silence-mode = false     # suppress terminal output; logs still written to file
 # deadline-mode       = "soft"      # hard: also stop the running statement
 # fail-on-deadline    = false       # true: exit 4 if work was left
 
+# ── Per-table policy ──────────────────────────────────────────────────────────
+# Skip/priority rows in maintainer_logbook.table_policy.
+# policy-mode          = "off"      # off | read (log only) | enforce
+# policy-max-skip-days = 14         # a skip lapses this long after row creation
+
 # ── Autovacuum-disabled report ────────────────────────────────────────────────
 # skip-autovacuum-disabled-check = false     # set true to disable the report
 

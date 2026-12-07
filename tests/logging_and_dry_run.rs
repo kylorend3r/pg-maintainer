@@ -686,3 +686,48 @@ async fn test_logbook_views_classify_repeat_offenders() {
     .map(|(t, p)| (t.to_string(), p.to_string(), 6));
     assert_eq!(found, expected);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL at 127.0.0.1:5432 (pgm_test)"]
+async fn test_table_policy_expiry_and_skip_cap() {
+    let (client, connection) = tokio_postgres::connect(
+        "host=127.0.0.1 port=5432 user=pgm_test password=pgm_test dbname=pgm_test",
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    pg_maintainer::schema::ensure_logbook_schema(&client)
+        .await
+        .unwrap();
+    pg_maintainer::schema::ensure_policy_table(&client)
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "BEGIN;
+             INSERT INTO maintainer_logbook.table_policy
+               (schema_name, table_name, skip, skip_until, created_at, reason)
+             VALUES ('pol_test', 'current', true, NULL, now(), 'r'),
+                    ('pol_test', 'expired', true, now() - interval '1 day', now(), 'r'),
+                    ('pol_test', 'capped', true, NULL, now() - interval '30 days', 'r');",
+        )
+        .await
+        .unwrap();
+    let rows = client
+        .query(pg_maintainer::queries::FIND_TABLE_POLICIES, &[&14i32])
+        .await
+        .unwrap();
+    client.batch_execute("ROLLBACK").await.unwrap();
+
+    let mut found: Vec<(String, bool)> = rows
+        .iter()
+        .filter(|r| r.get::<_, String>("schema_name") == "pol_test")
+        .map(|r| (r.get("table_name"), r.get("skip")))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [("capped".to_string(), false), ("current".to_string(), true)]
+    );
+}

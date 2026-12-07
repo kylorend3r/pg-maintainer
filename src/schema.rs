@@ -55,13 +55,14 @@ pub struct LogbookView {
 
 pub const TABLE_HEALTH_VIEW: LogbookView = LogbookView {
     name: "v_table_health",
-    version: 1,
+    version: 2,
     select: r#"
     WITH recent AS (
         SELECT *, row_number() OVER (PARTITION BY schema_name, table_name
                                      ORDER BY logged_at DESC, id DESC) AS rn
         FROM maintainer_logbook.maintenance_logbook
         WHERE logged_at > now() - interval '30 days'
+          AND status <> 'policy_skip'
     )
     SELECT schema_name, table_name,
            count(*)                                            AS attempts,
@@ -84,7 +85,7 @@ pub const TABLE_HEALTH_VIEW: LogbookView = LogbookView {
 // Filters on `mode`: the `operation` column only holds the command (VACUUM, ...).
 pub const REPEAT_OFFENDERS_VIEW: LogbookView = LogbookView {
     name: "v_repeat_offenders",
-    version: 1,
+    version: 2,
     select: r#"
     SELECT schema_name, table_name,
            count(DISTINCT logged_at::date)             AS days_flagged,
@@ -107,6 +108,7 @@ pub const REPEAT_OFFENDERS_VIEW: LogbookView = LogbookView {
     FROM maintainer_logbook.maintenance_logbook
     WHERE logged_at > now() - interval '14 days'
       AND mode IN ('prevent-bloat', 'needs-vacuum')
+      AND status <> 'policy_skip'
     GROUP BY schema_name, table_name
     HAVING count(DISTINCT logged_at::date) >= 5
 "#,
@@ -177,6 +179,35 @@ async fn schema_exists(client: &Client, schema_name: &str) -> Result<bool> {
         .await
         .context("Failed to check if schema exists")?;
     Ok(row.get(0))
+}
+
+// Includes the tuning columns so later releases need no table change.
+const CREATE_POLICY_TABLE_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS maintainer_logbook.table_policy (
+        id                   bigserial PRIMARY KEY,
+        schema_name          text NOT NULL,
+        table_name           text NOT NULL,
+        is_pattern           boolean NOT NULL DEFAULT false,
+        skip                 boolean NOT NULL DEFAULT false,
+        skip_until           timestamptz,
+        skip_modes           text[],
+        priority             int,
+        bloat_threshold_pct  int,
+        vacuum_cost_delay_ms int,
+        vacuum_cost_limit    int,
+        vacuum_parallel      int,
+        lock_timeout_ms      int,
+        owner_team           text,
+        reason               text NOT NULL,
+        created_by           text NOT NULL DEFAULT current_user,
+        created_at           timestamptz NOT NULL DEFAULT now()
+    )
+"#;
+
+/// Create the policy table. Called only when policy is enabled.
+pub async fn ensure_policy_table(client: &Client) -> Result<(), tokio_postgres::Error> {
+    client.execute(CREATE_POLICY_TABLE_SQL, &[]).await?;
+    Ok(())
 }
 
 /// Create the maintainer_logbook schema and tables if they don't exist.
