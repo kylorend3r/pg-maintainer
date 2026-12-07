@@ -65,12 +65,12 @@ struct LogEvent<'a> {
 /// `-YYYY-MM-DD` before the file's extension, e.g. `maintainer.log` becomes
 /// `maintainer-2026-09-13.log`; a path with no extension gets the date suffix
 /// appended instead. Directory components are preserved unchanged.
-pub fn rotated_log_path(log_file: &str, rotation: LogRotation, date: chrono::NaiveDate) -> String {
+pub fn rotated_log_path(log_file: &str, rotation: LogRotation, date: jiff::civil::Date) -> String {
     if rotation == LogRotation::None {
         return log_file.to_string();
     }
 
-    let date_str = date.format("%Y-%m-%d");
+    let date_str = date.strftime("%Y-%m-%d");
     let path = Path::new(log_file);
 
     // Path::new("maintainer.log").parent() is Some("") for a bare filename,
@@ -139,8 +139,9 @@ impl Logger {
     }
 
     fn timestamp(&self) -> String {
-        chrono::Utc::now()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
             .to_string()
     }
 

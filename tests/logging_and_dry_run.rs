@@ -93,7 +93,10 @@ fn test_log_rotation_invalid_value_rejected() {
 fn test_log_rotation_daily_creates_dated_file() {
     let dir = TempDir::new().unwrap();
     let log_path = dir.path().join("test.log");
-    let today = chrono::Utc::now().date_naive().format("%Y-%m-%d");
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
+        .strftime("%Y-%m-%d");
     let dated_log_path = dir.path().join(format!("test-{today}.log"));
 
     let _ = cmd()
