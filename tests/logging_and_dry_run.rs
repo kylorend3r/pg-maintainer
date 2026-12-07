@@ -731,3 +731,65 @@ async fn test_table_policy_expiry_and_skip_cap() {
         [("capped".to_string(), false), ("current".to_string(), true)]
     );
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL at 127.0.0.1:5432 (pgm_test)"]
+async fn test_deadline_during_lock_retry_exits_4() {
+    let (client, connection) = tokio_postgres::connect(
+        "host=127.0.0.1 port=5432 user=pgm_test password=pgm_test dbname=pgm_test",
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    // Hold a lock that blocks ANALYZE, but not discovery, until the run is over.
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS lock_deadline_test CASCADE;
+             CREATE SCHEMA lock_deadline_test;
+             CREATE TABLE lock_deadline_test.t AS SELECT 1 AS id;",
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "BEGIN;
+             LOCK TABLE lock_deadline_test.t IN SHARE UPDATE EXCLUSIVE MODE;",
+        )
+        .await
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("lock.log");
+    let stop_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(4);
+    let output = cmd()
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5432",
+            "--database",
+            "pgm_test",
+        ])
+        .args(["--username", "pgm_test", "--password", "pgm_test"])
+        .args(["--schema", "lock_deadline_test", "--mode", "never-analyzed"])
+        .args([
+            "--lock-timeout-retries",
+            "20",
+            "--lock-timeout-retry-delay-ms",
+            "500",
+        ])
+        .args(["--stop-at", &stop_at.to_string(), "--fail-on-deadline"])
+        .arg("--log-file")
+        .arg(&log_path)
+        .output()
+        .unwrap();
+    client
+        .batch_execute("ROLLBACK; DROP SCHEMA lock_deadline_test CASCADE")
+        .await
+        .unwrap();
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(output.status.code(), Some(4), "{log}");
+    assert!(log.contains("deadline reached while retrying"), "{log}");
+}
