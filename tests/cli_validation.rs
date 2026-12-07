@@ -2334,3 +2334,13 @@ fn test_invalid_deadline_values_are_usage_errors() {
             .code(2);
     }
 }
+
+#[test]
+fn test_hard_deadline_rejects_shutdown_mode_finish() {
+    Command::cargo_bin("pg-maintainer")
+        .unwrap()
+        .args(["--schema", "public", "--mode", "prevent-bloat"])
+        .args(["--deadline-mode", "hard", "--shutdown-mode", "finish"])
+        .assert()
+        .code(2);
+}

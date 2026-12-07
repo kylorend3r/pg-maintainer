@@ -5,7 +5,7 @@ use pg_maintainer::config::{
     DEFAULT_REPLICA_LAG_WAIT_SECONDS, DEFAULT_WRAPAROUND_MIN_AGE, LOGBOOK_SCHEMA_NAME,
 };
 use pg_maintainer::connection::{self, ConnectionConfig};
-use pg_maintainer::deadline;
+use pg_maintainer::deadline::{self, DeadlineMode};
 use pg_maintainer::logging::{LogLevel, Logger};
 use pg_maintainer::operations;
 use pg_maintainer::types::{LogFormat, LogRotation, Mode, OrderBy, ShutdownMode, SslMode};
@@ -295,6 +295,15 @@ struct Args {
     )]
     stop_at: Option<String>,
 
+    /// soft: let the running statement finish. hard: stop it at the deadline the
+    /// way --shutdown-mode stops it on a signal.
+    #[arg(
+        long,
+        value_enum,
+        help = "At the deadline: soft (finish the statement) | hard (stop it) (default: soft)"
+    )]
+    deadline_mode: Option<DeadlineMode>,
+
     /// Exit with code 4 if the deadline left work undone (default: exit 0).
     #[arg(
         long,
@@ -487,6 +496,7 @@ struct Config {
     max_runtime_minutes: Option<u64>,
     stop_at: Option<String>,
     fail_on_deadline: Option<bool>,
+    deadline_mode: Option<DeadlineMode>,
     max_replica_lag_seconds: Option<f64>,
     max_replica_lag_wait_seconds: Option<u64>,
     skip_xmin_horizon_check: Option<bool>,
@@ -669,6 +679,9 @@ fn merge_config(file: Config, mut args: Args) -> Args {
     if args.stop_at.is_none() {
         args.stop_at = file.stop_at;
     }
+    if args.deadline_mode.is_none() {
+        args.deadline_mode = file.deadline_mode;
+    }
     if !args.fail_on_deadline {
         args.fail_on_deadline = file.fail_on_deadline.unwrap_or(false);
     }
@@ -839,6 +852,11 @@ fn apply_dsn(mut args: Args) -> Result<(Args, DsnOutcome)> {
     Ok((args, outcome))
 }
 
+/// Whether a SIGTERM/SIGINT arrived (a hard deadline also stops the run).
+fn signalled() -> bool {
+    pg_maintainer::shutdown::stop_reason() == Some(pg_maintainer::shutdown::StopReason::Signal)
+}
+
 /// Why a phase is not running.
 fn skip_reason(enabled: bool, signalled: bool) -> &'static str {
     match (enabled, signalled) {
@@ -936,6 +954,15 @@ async fn run() -> Result<u8> {
             .error(clap::error::ErrorKind::ValueValidation, message)
             .exit()
     });
+    let deadline_mode = args.deadline_mode.unwrap_or_default();
+    if deadline_mode == DeadlineMode::Hard && args.shutdown_mode == ShutdownMode::Finish {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--deadline-mode hard cannot be used with --shutdown-mode finish",
+            )
+            .exit();
+    }
     let deadline_instant = run_deadline.as_ref().map(|d| {
         let budget = d.at.timestamp().duration_since(launched_at.timestamp());
         launched + budget.unsigned_abs()
@@ -1307,6 +1334,18 @@ async fn run() -> Result<u8> {
             signal_rx,
             logger.clone(),
         );
+
+        // Hard mode: at the deadline, stop the run the same way a signal does.
+        if deadline_mode == DeadlineMode::Hard && deadline_instant.is_some() {
+            let shutdown_tx = shutdown_tx.clone();
+            let signal_tx = signal_tx.clone();
+            tokio::spawn(async move {
+                deadline::wait(deadline_instant).await;
+                pg_maintainer::shutdown::mark_deadline();
+                let _ = shutdown_tx.send(true);
+                let _ = signal_tx.send("deadline");
+            });
+        }
     }
 
     // Resolve schemas early so we can acquire the advisory lock before any maintenance work
@@ -1618,7 +1657,7 @@ async fn run() -> Result<u8> {
         logger.log(
             LogLevel::Info,
             &format!(
-                "Deadline: {} (set by {}); no new table is started after it.",
+                "Deadline: {} (set by {}, {deadline_mode:?} mode); no new table is started after it.",
                 d.at.strftime("%Y-%m-%d %H:%M:%S %:z"),
                 d.flag
             ),
@@ -1655,7 +1694,7 @@ async fn run() -> Result<u8> {
     let vacuum_summary = if may_start(
         enabled_modes.contains(&Mode::NeverVacuumed),
         "never-vacuumed",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -1696,10 +1735,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (never vacuumed) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::NeverVacuumed),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::NeverVacuumed), signalled())
             ),
         );
         Default::default()
@@ -1709,7 +1745,7 @@ async fn run() -> Result<u8> {
     let analyze_summary = if may_start(
         enabled_modes.contains(&Mode::NeverAnalyzed),
         "never-analyzed",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -1749,10 +1785,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping ANALYZE (never analyzed) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::NeverAnalyzed),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::NeverAnalyzed), signalled())
             ),
         );
         Default::default()
@@ -1762,7 +1795,7 @@ async fn run() -> Result<u8> {
     let freeze_summary = if may_start(
         enabled_modes.contains(&Mode::PreventWraparound),
         "prevent-wraparound",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -1805,7 +1838,7 @@ async fn run() -> Result<u8> {
                 "Skipping VACUUM FREEZE (wraparound candidates) ({})",
                 skip_reason(
                     enabled_modes.contains(&Mode::PreventWraparound),
-                    *shutdown_rx.borrow()
+                    signalled()
                 )
             ),
         );
@@ -1816,7 +1849,7 @@ async fn run() -> Result<u8> {
     let bloat_summary = if may_start(
         enabled_modes.contains(&Mode::PreventBloat),
         "prevent-bloat",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -1864,10 +1897,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (bloat) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::PreventBloat),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::PreventBloat), signalled())
             ),
         );
         Default::default()
@@ -1877,7 +1907,7 @@ async fn run() -> Result<u8> {
     let needs_vacuum_summary = if may_start(
         enabled_modes.contains(&Mode::NeedsVacuum),
         "needs-vacuum",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -2054,10 +2084,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (needs vacuum) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::NeedsVacuum),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::NeedsVacuum), signalled())
             ),
         );
         Default::default()
@@ -2067,7 +2094,7 @@ async fn run() -> Result<u8> {
     let vacuum_overdue_summary = if may_start(
         enabled_modes.contains(&Mode::VacuumOverdue),
         "vacuum-overdue",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -2113,10 +2140,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping VACUUM (overdue) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::VacuumOverdue),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::VacuumOverdue), signalled())
             ),
         );
         Default::default()
@@ -2126,7 +2150,7 @@ async fn run() -> Result<u8> {
     let analyze_overdue_summary = if may_start(
         enabled_modes.contains(&Mode::AnalyzeOverdue),
         "analyze-overdue",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -2171,10 +2195,7 @@ async fn run() -> Result<u8> {
             LogLevel::Info,
             &format!(
                 "Skipping ANALYZE (overdue) ({})",
-                skip_reason(
-                    enabled_modes.contains(&Mode::AnalyzeOverdue),
-                    *shutdown_rx.borrow()
-                )
+                skip_reason(enabled_modes.contains(&Mode::AnalyzeOverdue), signalled())
             ),
         );
         Default::default()
@@ -2186,7 +2207,7 @@ async fn run() -> Result<u8> {
     let also_tables_summary = if may_start(
         !also_tables.is_empty(),
         "also-tables",
-        *shutdown_rx.borrow(),
+        signalled(),
         deadline_instant,
         &logger,
         &mut phases_not_started,
@@ -2369,7 +2390,7 @@ async fn run() -> Result<u8> {
     }
 
     // Exit with code 130 if shutdown was requested (SIGTERM/SIGINT)
-    if *shutdown_rx.borrow() {
+    if signalled() {
         logger.log_always(
             LogLevel::Warning,
             "pg-maintainer was terminated by signal — exiting with code 130",

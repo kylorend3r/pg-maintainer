@@ -1,5 +1,6 @@
-//! Run deadline (`--max-runtime-minutes`, `--stop-at`). Soft: no new table is
-//! started once the deadline passes; the running statement finishes.
+//! Run deadline (`--max-runtime-minutes`, `--stop-at`). No new table is started
+//! once it passes. In soft mode the running statement finishes; in hard mode it
+//! is stopped through the shutdown watcher.
 
 use crate::logging::{LogContext, LogLevel, Logger};
 use crate::shutdown;
@@ -11,6 +12,29 @@ pub const MAX_RUNTIME_MINUTES: u64 = 1440;
 
 static REACHED: AtomicBool = AtomicBool::new(false);
 static TABLES_LEFT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DeadlineMode {
+    #[default]
+    Soft,
+    Hard,
+}
+
+/// Whether the deadline (not a signal) is what is stopping the run.
+pub fn interrupted() -> bool {
+    shutdown::stop_reason() == Some(shutdown::StopReason::Deadline)
+}
 
 /// The binding deadline and the flag that set it.
 #[derive(Debug, Clone)]

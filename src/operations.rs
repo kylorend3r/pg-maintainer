@@ -695,10 +695,16 @@ async fn handle_shutdown_interrupt(
     mode: &str,
     duration_ms: i64,
 ) {
+    let cause = if deadline::interrupted() {
+        "deadline"
+    } else {
+        "shutdown"
+    };
+    let message = format!("cancelled by {cause}");
     logger.log(
         LogLevel::Warning,
         &format!(
-            "\"{schema}\".\"{table}\" interrupted by shutdown (statement cancelled); safe to re-run"
+            "\"{schema}\".\"{table}\" interrupted by {cause} (statement cancelled); safe to re-run"
         ),
     );
     summary.skipped += 1;
@@ -715,7 +721,7 @@ async fn handle_shutdown_interrupt(
                 dead_tuples_before: None,
                 dead_tuples_reduced_approx: None,
                 duration_ms,
-                error_message: Some("cancelled by shutdown"),
+                error_message: Some(&message),
             },
         )
         .await;
@@ -1120,15 +1126,15 @@ pub async fn run_vacuum_never_vacuumed(
             ));
         }
         // Check if shutdown was requested
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
         if let Some(gate) = lag_gate {
@@ -1260,6 +1266,9 @@ pub async fn run_vacuum_never_vacuumed(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -1342,15 +1351,15 @@ pub async fn run_analyze_never_analyzed(
             ));
         }
         // Check if shutdown was requested
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
         if let Some(gate) = lag_gate {
@@ -1473,6 +1482,9 @@ pub async fn run_analyze_never_analyzed(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -1598,15 +1610,15 @@ pub async fn run_freeze_wraparound(
             ));
         }
         // Check if shutdown was requested
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
         if let Some(gate) = lag_gate {
@@ -1728,6 +1740,9 @@ pub async fn run_freeze_wraparound(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -1816,15 +1831,15 @@ pub async fn run_bloat_vacuum(
             ));
         }
         // Check if shutdown was requested
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
 
@@ -1970,6 +1985,9 @@ pub async fn run_bloat_vacuum(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -2055,15 +2073,15 @@ pub async fn run_needs_vacuum(
             ));
         }
         // Check if shutdown was requested
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
 
@@ -2246,6 +2264,9 @@ pub async fn run_needs_vacuum(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -2327,15 +2348,15 @@ pub async fn run_vacuum_overdue(
                 "connection closed",
             ));
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
 
@@ -2471,6 +2492,9 @@ pub async fn run_vacuum_overdue(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -2551,15 +2575,15 @@ pub async fn run_analyze_overdue(
                 "connection closed",
             ));
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
 
@@ -2695,6 +2719,9 @@ pub async fn run_analyze_overdue(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}
@@ -2916,6 +2943,9 @@ pub async fn wait_for_replica_lag(
             _ = tokio::time::sleep(poll.min(remaining)) => {}
             _ = shutdown_rx.changed() => {
                 gate.add_waited(started.elapsed());
+                if deadline::interrupted() {
+                    return Ok(LagGateVerdict::DeadlineReached);
+                }
                 logger.log(
                     LogLevel::Warning,
                     "Shutdown signal received while waiting for replication lag.",
@@ -3363,15 +3393,15 @@ pub async fn run_also_tables(
                 "connection closed",
             ));
         }
+        if deadline::passed(policy.deadline) {
+            deadline::reach(logger, tables.len() - i);
+            break;
+        }
         if *shutdown_rx.borrow() {
             logger.log(
                 LogLevel::Warning,
                 "Shutdown signal received — stopping after current table.",
             );
-            break;
-        }
-        if deadline::passed(policy.deadline) {
-            deadline::reach(logger, tables.len() - i);
             break;
         }
 
@@ -3520,6 +3550,9 @@ pub async fn run_also_tables(
                             duration_ms,
                         )
                         .await;
+                        if deadline::interrupted() {
+                            deadline::reach(logger, tables.len() - i - 1);
+                        }
                         break;
                     }
                     OpErrorKind::LockTimeout | OpErrorKind::Other => {}

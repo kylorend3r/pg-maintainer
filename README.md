@@ -124,9 +124,10 @@ pg-maintainer -d mydb -s public --mode needs-vacuum --stop-at 05:30
 - `--max-runtime-minutes` counts from launch. `--stop-at HH:MM` is the next occurrence in the host's local time. With both, the earlier one wins.
 - The exit code is 0 unless `--fail-on-deadline` is set. Failed tables still exit 1.
 - The summary reports tables left in discovered lists and phases that never started.
-- **The running statement is not interrupted**, so a VACUUM on a very large table can overrun the window. `--max-table-size-gb` can exclude such tables.
+- With the default `--deadline-mode soft` the running statement is not interrupted, so a VACUUM on a very large table can overrun the window.
+- `--deadline-mode hard` stops it at the deadline as `--shutdown-mode` does on a signal (cancel, then terminate after `--shutdown-grace-seconds`). The logbook records `cancelled` / `cancelled by deadline`, and the exit code is 0 or 4, not 130. It cannot be combined with `--shutdown-mode finish`.
 - Phases run in a fixed order, so an early phase can use the whole window. Run `prevent-wraparound` as its own invocation without a deadline.
-- In Kubernetes, `activeDeadlineSeconds` must leave room for the running statement to finish.
+- In Kubernetes, `activeDeadlineSeconds` must be larger than the runtime budget plus the shutdown grace in hard mode, and leave room for the running statement in soft mode.
 
 ### Signals and shutdown
 
@@ -341,6 +342,7 @@ Every option except `--config` has a TOML key of the same name.
 | `--shutdown-grace-seconds` | Wait between cancel and terminate, 1-300 | `10` | `shutdown-grace-seconds` |
 | `--max-runtime-minutes` | Start no new table after this many minutes, 1-1440 | no limit | `max-runtime-minutes` |
 | `--stop-at` | Start no new table after `HH:MM` or an RFC 3339 time | no limit | `stop-at` |
+| `--deadline-mode` | `soft` finishes the running statement, `hard` stops it | `soft` | `deadline-mode` |
 | `--fail-on-deadline` | Exit 4 if the deadline left work undone | `false` | `fail-on-deadline` |
 | `--max-replica-lag-seconds` | Replay lag above which tables are held | no gating | `max-replica-lag-seconds` |
 | `--max-replica-lag-wait-seconds` | Per-table wait budget; 0 skips at once | `300` | `max-replica-lag-wait-seconds` |
